@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Змейка · монитор миссии</title>
+    <link rel="stylesheet" href="/app.css">
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <p class="eyebrow">СИМУЛЯЦИЯ</p>
+          <h1>Змейка</h1>
+        </div>
+        <p id="connection" role="status">Ожидание телеметрии</p>
+      </header>
+      <div class="layout">
+        <section class="panel field">
+          <div class="panel-title">
+            <h2>Полётное поле</h2>
+            <span id="grid"></span>
+          </div>
+          <canvas id="map" width="600" height="600" aria-label="Сетка поля, след лидера и позиции дронов"></canvas>
+          <div class="legend">
+            <span><i class="leader"></i>Лидер</span>
+            <span><i class="follower"></i>Ведомые</span>
+            <span><i class="path"></i>След лидера</span>
+          </div>
+        </section>
+        <aside aria-label="Телеметрия">
+          <section class="panel">
+            <div class="panel-title"><h2>Миссия</h2><time id="clock">00:00</time></div>
+            <p id="phase" class="phase">Ожидание</p>
+            <p id="event"></p>
+            <dl>
+              <div><dt>ArUco</dt><dd id="marker">—</dd></div>
+              <div><dt>Цепочка</dt><dd id="chain">—</dd></div>
+              <div><dt>Дистанции</dt><dd id="distances">—</dd></div>
+            </dl>
+          </section>
+          <section class="panel">
+            <div class="panel-title"><h2>Дроны</h2></div>
+            <ul id="drones"></ul>
+          </section>
+          <section class="panel">
+            <div class="panel-title"><h2>Обнаруженные квадраты</h2><span id="count">0</span></div>
+            <ul id="apples"></ul>
+          </section>
+        </aside>
+      </div>
+    </main>
+  </body>
+</html>

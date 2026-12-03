@@ -1,0 +1,47 @@
+:root {
+  color-scheme: dark;
+  color: #edf1ff;
+  background: #101523;
+  font: 16px/1.5 system-ui, sans-serif;
+  --muted: #a4b0ca;
+  --line: #33405b;
+  --panel: #1a2235;
+  --mint: #76efd0;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: min(1100px, calc(100% - 40px)); margin: 36px auto 60px; }
+header, .panel-title, dl div, li { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+header { margin-bottom: 22px; align-items: end; }
+h1, h2, p, dl, dd { margin: 0; }
+h1 { font-size: clamp(2.2rem, 6vw, 4rem); line-height: 1; font-weight: 750; letter-spacing: -.05em; }
+h2 { font-size: 1.04rem; }
+.eyebrow, time { font: 600 .78rem ui-monospace, monospace; letter-spacing: .10em; color: var(--mint); }
+.eyebrow { margin-bottom: 7px; }
+#connection { color: var(--muted); font-size: .85rem; text-align: right; }
+.layout { display: grid; grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr); gap: 18px; align-items: start; }
+aside { display: grid; gap: 14px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 15px; padding: 19px 20px; }
+.panel-title { margin-bottom: 12px; }
+.panel-title span, dt, #event { color: var(--muted); font-size: .87rem; }
+canvas { display: block; width: 100%; height: auto; border-radius: 10px; background: #12192b; }
+.legend { display: flex; gap: 8px 18px; flex-wrap: wrap; margin-top: 13px; color: var(--muted); font-size: .82rem; }
+.legend span, li span { display: inline-flex; align-items: center; gap: 7px; }
+i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; }
+.leader { background: #76efd0; }
+.follower { background: #aab2ff; }
+.path { background: #589eab; width: 15px; height: 3px; border-radius: 2px; }
+.phase { color: var(--mint); font-size: 1.3rem; font-weight: 650; }
+#event { min-height: 2.8em; }
+dl, ul { padding: 0; margin: 10px 0 0; }
+dl div, li { padding: 8px 0; border-top: 1px solid var(--line); font-size: .85rem; }
+dd { text-align: right; }
+li:last-child, dl div:last-child { padding-bottom: 0; }
+li span:last-child { color: var(--muted); text-align: right; }
+
+@media (max-width: 720px) {
+  main { width: calc(100% - 24px); margin-top: 22px; }
+  .layout { grid-template-columns: 1fr; }
+  .panel { padding: 15px; }
+}
