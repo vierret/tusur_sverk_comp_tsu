@@ -465,7 +465,8 @@ class Mission:
             raise FlightStopped("PX4 не подтвердил набор высоты.")
 
         emit("localize", "Высота набрана. Перехожу к точкам карты ArUco.", start)
-        yaw = self.read_state(FRAME).yaw
+        # yaw в map доступен всегда; aruco_map появится после захвата метки.
+        yaw = self.read_state("map").yaw
         return yaw if math.isfinite(yaw) else 0.0
 
     def navigate(self, point, yaw, protected=False):
@@ -475,23 +476,18 @@ class Mission:
         if protected:
             self.swarm.protected_navigate(point, yaw)
             return
-        result = self.drone.control.navigate(
-            x=point[0], y=point[1], z=point[2], yaw=yaw, frame_id=FRAME,
-            speed=self.config["speed"], auto_arm=False, timeout=5.0,
-        )
-        if not result.success:
-            raise FlightStopped(f"Штатная навигация отклонила точку в {FRAME}: {result.message}")
-        end = time.monotonic() + 13.0
-        while time.monotonic() < end:
-            state = self.read_state(FRAME)
-            if not state.armed:
-                raise FlightStopped("PX4 разоружён.")
-            if not all(math.isfinite(value) for value in (state.x, state.y, state.z)):
-                raise FlightStopped("Штатная телеметрия не выдаёт координаты aruco_map.")
-            if math.dist((state.x, state.y, state.z), point) <= 0.19:
-                return
-            time.sleep(0.13)
-        raise FlightStopped("Не удалось достигнуть заданной точки.")
+        # navigate_wait следит за прибытием на борту (action /navigate_to),
+        # без опроса телеметрии в aruco_map из Python.
+        try:
+            self.drone.control.navigate_wait(
+                x=point[0], y=point[1], z=point[2], yaw=yaw, frame_id=FRAME,
+                speed=self.config["speed"], auto_arm=False,
+                tolerance=0.19, timeout=13.0,
+            )
+        except TimeoutError as error:
+            raise FlightStopped(f"Не удалось достигнуть точки в {FRAME}: {error}")
+        except RuntimeError as error:
+            raise FlightStopped(f"Штатная навигация отклонила точку в {FRAME}: {error}")
 
     def scan(self, detector):
         detector.reset()
