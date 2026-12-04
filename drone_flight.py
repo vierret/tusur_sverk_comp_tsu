@@ -234,9 +234,12 @@ class SwarmLink:
         except Exception:
             radio_event("tx", self.own, self.peer, data, "Доставка не подтверждена")
             raise
-        if not getattr(answer, "success", getattr(answer, "ok", False)):
+        delivered = getattr(answer, "delivered", None)
+        if delivered is None:
+            delivered = getattr(answer, "success", getattr(answer, "ok", False))
+        if not delivered:
             radio_event("tx", self.own, self.peer, data, "Доставка не подтверждена")
-            raise FlightStopped("ESP-NOW не подтвердил доставку.")
+            raise FlightStopped(getattr(answer, "error", "") or "ESP-NOW не подтвердил доставку.")
         radio_event("tx", self.own, self.peer, data, "Доставка подтверждена")
 
     def wait(self, commands, sequence=None, timeout=22):
