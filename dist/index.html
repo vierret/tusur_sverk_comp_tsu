@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Локальная панель миссии «Змейка» для дронов Обрик">
+  <title>Змейка · Обрик</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-inner">
+      <div class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>Змейка <small>ОБРИК</small></span></div>
+      <span class="local"><i></i>Локальная панель</span>
+    </div>
+  </header>
+  <main>
+    <div class="page-heading">
+      <div><h1>Миссия «Змейка»</h1><p>Расставьте дроны на карте и проверьте маршрут в симуляции.</p></div>
+      <div class="run-actions">
+        <button id="radio-open" class="button secondary" type="button">Чат ESP-NOW</button>
+        <button id="reset" class="button secondary" type="button">↺ <span>Сброс</span></button>
+        <button id="run" class="button primary" type="button">Запустить симуляцию</button>
+      </div>
+    </div>
+    <div class="workspace">
+      <div class="map-column">
+        <section class="panel map-panel" aria-labelledby="map-title">
+          <div class="panel-head"><div><h2 id="map-title">Карта ArUco</h2><p id="map-caption">4 × 4 метки</p></div><button id="map-settings" class="button secondary compact" type="button">Настроить метки</button></div>
+          <div class="map-tools">
+            <span id="placement-label">Стартовые позиции</span>
+            <div class="map-options" id="map-options" role="group" aria-labelledby="placement-label"></div>
+          </div>
+          <div class="board">
+            <div class="axis-y" id="axis-y" aria-hidden="true"></div>
+            <div class="arena">
+              <div id="cells" class="cells" role="group" aria-label="Метки ArUco"></div>
+              <canvas id="trails" class="trails" aria-hidden="true"></canvas>
+              <div id="fleet-layer" class="fleet-layer" aria-hidden="true"></div>
+            </div>
+            <div></div><div class="axis-x" id="axis-x" aria-hidden="true"></div>
+          </div>
+          <div class="discovery" id="map-discovery" role="status" aria-atomic="true">
+            <span class="discovery-icon" aria-hidden="true"></span>
+            <div class="discovery-message">
+              <strong id="discovery-title">Цели ещё не найдены</strong>
+              <span id="discovery-marker" class="discovery-marker" hidden></span>
+            </div>
+            <span id="discovery-count" class="discovery-count" hidden></span>
+          </div>
+          <div class="map-foot"><span id="map-hint" role="status"></span><span class="map-key"><i></i> След ведущего</span></div>
+        </section>
+        <section class="panel journal" aria-labelledby="journal-title">
+          <div class="panel-head"><h2 id="journal-title">Журнал миссии</h2><span id="mission-phase" class="phase">Готово к старту</span></div>
+          <ol id="events" aria-live="polite"></ol>
+        </section>
+        <section class="panel" id="leader-flight" aria-labelledby="flight-title">
+          <div class="panel-head"><div><h2 id="flight-title">Полёт ведущего</h2><p id="flight-status" role="status">Готов к настройке</p></div></div>
+          <div class="flight-actions">
+            <button type="button" class="button primary compact" id="flight-open">Настроить полёт</button>
+            <button type="button" class="button secondary compact" id="flight-land" disabled>Остановить и посадить</button>
+          </div>
+        </section>
+      </div>
+      <aside class="sidebar" aria-label="Настройки миссии">
+        <section class="panel fleet" aria-labelledby="fleet-title">
+          <div class="panel-head"><div><h2 id="fleet-title">Дроны</h2><p id="fleet-summary"></p></div><button type="button" class="button secondary compact" id="refresh">Проверить сеть</button></div>
+          <div class="fleet-settings">
+            <label for="real-count">Физических дронов</label>
+            <select id="real-count" aria-describedby="fleet-summary">
+              <option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option>
+            </select>
+          </div>
+          <div id="drone-list" class="drone-list"></div>
+        </section>
+        <section class="panel detector" aria-labelledby="detector-title">
+          <div class="panel-head"><div><h2 id="detector-title">Детекция цвета</h2><p>Обработка на ведущем дроне</p></div></div>
+          <div class="detector-body">
+            <div class="detection-result" id="detection-result" role="status" aria-atomic="true">
+              <span class="detection-result-dot" aria-hidden="true"></span>
+              <div><strong id="detection-label">Нет данных с ведущего</strong><p id="detection-detail">Примените цвет для проверки.</p></div>
+            </div>
+            <div class="detector-profile">
+              <div id="target-palette" class="target-palette" role="group" aria-label="Цвет цели"></div>
+              <label class="custom-color">Другой цвет <input id="target-color" type="color" value="#e53935"></label>
+              <div class="profile-selection"><span id="profile-swatch" hidden aria-hidden="true"></span><span id="profile-range"></span></div>
+              <div class="profile-actions">
+                <button id="apply-profile" class="button primary compact" type="button" disabled>Применить</button>
+                <button id="detection-watch" class="button secondary compact" type="button" disabled>Проверить детекцию</button>
+              </div>
+              <p id="profile-status" role="status"></p>
+            </div>
+            <details class="simulation-colors">
+              <summary>Пороги детекции</summary>
+              <label id="tolerance-label" for="tolerance" class="range-label">Допуск по тону (HSV) <output id="tolerance-value" for="tolerance"></output></label>
+              <input id="tolerance" type="range" min="1" max="60" step="1">
+              <label for="area" class="range-label">Минимальная доля кадра <output id="area-value" for="area"></output></label>
+              <input id="area" type="range" min="0.1" max="60" step="0.1">
+              <label for="frames" class="range-label">Кадров для подтверждения <output id="frames-value" for="frames"></output></label>
+              <input id="frames" type="range" min="1" max="8" step="1">
+            </details>
+            <details class="simulation-colors"><summary>Цвета для симуляции</summary><div id="colors" class="colors"></div></details>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </main>
+  <dialog id="map-dialog" aria-labelledby="dialog-title">
+    <form id="map-form">
+      <div class="panel-head"><div><h2 id="dialog-title">Метки полигона</h2><p>Укажите ID в том же порядке, что на поле.</p></div></div>
+      <label for="ids">Таблица ID (сверху вниз)</label><textarea id="ids" rows="4" required></textarea>
+      <div class="spacing-fields">
+        <label>Шаг по X, м<input id="spacing-x" type="number" min="0.001" step="any" required></label>
+        <label>Шаг по Y, м<input id="spacing-y" type="number" min="0.001" step="any" required></label>
+      </div>
+      <label class="import-control">Импорт карты Сверх (.txt)<input id="map-file" type="file" accept=".txt,text/plain"></label>
+      <button type="button" class="button secondary compact" id="load-tusur">Загрузить карту TUSUR 4 × 4</button>
+      <p class="form-error" id="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="button secondary" id="cancel-map">Отмена</button><button type="submit" class="button primary">Сохранить карту</button></div>
+    </form>
+  </dialog>
+  <dialog id="flight-dialog" aria-labelledby="flight-dialog-title">
+    <form id="flight-form">
+      <div class="panel-head"><div><h2 id="flight-dialog-title">Запуск ведущего</h2><p id="flight-board"></p></div></div>
+      <details class="flight-settings">
+        <summary>Высота и скорость</summary>
+        <div class="spacing-fields">
+          <label>Высота от старта, м<input id="flight-height" type="number" min="0.5" max="1.2" step="0.05" value="0.8" required></label>
+          <label>Скорость, м/с<input id="flight-speed" type="number" min="0.2" max="0.5" step="0.05" value="0.35" required></label>
+        </div>
+      </details>
+      <label class="flight-confirm"><input id="flight-confirm" type="checkbox"> Дроны стоят на выбранных метках, полётная зона свободна</label>
+      <p class="flight-check-status" id="flight-check-status" role="status"></p>
+      <p class="form-error" id="flight-form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="button secondary" id="flight-close">Закрыть</button>
+        <button type="submit" class="button secondary" value="check">Проверить борт</button>
+        <button type="submit" class="button primary" value="start">Запустить</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="radio-dialog" aria-labelledby="radio-title">
+    <div class="panel-head"><div><h2 id="radio-title">Чат ESP-NOW</h2><p id="radio-status" role="status">Общение подключённых физических дронов</p></div></div>
+    <ol id="radio-events" class="radio-events"></ol>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" id="radio-close">Закрыть</button>
+      <button type="button" class="button primary" id="radio-listen">Слушать</button>
+    </div>
+  </dialog>
+</body>
+</html>

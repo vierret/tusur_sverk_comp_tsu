@@ -1,0 +1,164 @@
+export const SIZE = 4;
+export const COLORS = [
+  { title: "Зелёный", hex: "#158053", shades: ["#187c44", "#0c8163"] },
+  { title: "Жёлтый", hex: "#d59d22", shades: ["#ca8b20", "#d4ae24"] },
+  { title: "Розовый", hex: "#c33871", shades: ["#bf385a", "#c83e8c"] },
+  { title: "Синий", hex: "#2b73c4", shades: ["#2765bf", "#2688c6"] },
+];
+
+export const DRONE_COLORS = ["#6844bf", "#087970", "#9d570c"];
+
+const searchOrder = Array.from({ length: 16 }, (_, index) => {
+  const row = Math.floor(index / SIZE);
+  const column = index % SIZE;
+  return (SIZE - 1 - row) * SIZE + (row % 2 ? SIZE - 1 - column : column);
+});
+
+function neighbors(cell) {
+  const column = cell % SIZE;
+  return [
+    column < SIZE - 1 ? cell + 1 : -1,
+    column > 0 ? cell - 1 : -1,
+    cell >= SIZE ? cell - SIZE : -1,
+    cell < SIZE * (SIZE - 1) ? cell + SIZE : -1,
+  ].filter(next => next >= 0);
+}
+
+function paths(formation, blocked) {
+  const queue = [{ formation, path: [] }];
+  const seen = new Set([formation.join()]);
+  const reachable = new Map();
+  for (const step of queue) {
+    const [head] = step.formation;
+    if (!reachable.has(head)) reachable.set(head, step.path);
+    for (const next of neighbors(head)) {
+      if (blocked.includes(next) || step.formation.includes(next)) continue;
+      const moved = [next, ...step.formation.slice(0, -1)];
+      const key = moved.join();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      queue.push({ formation: moved, path: [...step.path, next] });
+    }
+  }
+  return reachable;
+}
+
+export function rgbHue(red, green, blue) {
+  const high = Math.max(red, green, blue);
+  const delta = high - Math.min(red, green, blue);
+  if (!delta) return null;
+  let sector = (red - green) / delta + 4;
+  if (high === red) sector = (green - blue) / delta;
+  else if (high === green) sector = (blue - red) / delta + 2;
+  return (sector * 60 + 360) % 360;
+}
+
+export function hexHue(hex) {
+  const [red, green, blue] = hex.slice(1).match(/../g).map(channel => parseInt(channel, 16));
+  return rgbHue(red, green, blue);
+}
+
+export function hueDistance(a, b) {
+  const difference = Math.abs(a - b);
+  return Math.min(difference, 360 - difference);
+}
+
+export function detects(target, detector) {
+  if (!target || target.area < detector.area) return false;
+  const tone = hexHue(target.hex);
+  if (tone === null) return false;
+  return detector.colors.some(index => hueDistance(tone, hexHue(COLORS[index].hex)) <= detector.tolerance);
+}
+
+function scatterTargets(startCells) {
+  const free = searchOrder.filter(cell => !startCells.includes(cell));
+  const targets = new Map();
+  for (const { hex, shades } of COLORS) {
+    const [cell] = free.splice(Math.floor(Math.random() * free.length), 1);
+    const variations = [hex, ...shades];
+    targets.set(cell, {
+      hex: variations[Math.floor(Math.random() * variations.length)],
+      area: 18 + Math.floor(Math.random() * 19),
+    });
+  }
+  return targets;
+}
+
+export function createMission(config) {
+  return {
+    positions: config.drones.map(drone => drone.cell),
+    trails: config.drones.map(() => []),
+    airborne: [false, false, false],
+    visited: new Set(),
+    found: new Map(),
+    phase: "Готово к старту",
+  };
+}
+
+export function* fly(config, model) {
+  const { positions, trails, airborne, visited, found } = model;
+  const targets = scatterTargets(positions);
+  const label = cell => `ArUco ${String(config.ids[cell]).padStart(2, "0")}`;
+  function move(drone, cell) {
+    positions[drone] = cell;
+    trails[drone].push(cell);
+    return { delay: 360 };
+  }
+
+  let length = 1;
+  let previous = null;
+  airborne[0] = true;
+  trails[0].push(positions[0]);
+  model.phase = "Поиск целей";
+  yield { text: `Ведущий взлетел над ${label(positions[0])}.`, delay: 650 };
+
+  while (true) {
+    const cell = positions[0];
+    if (!visited.has(cell) && previous !== null) {
+      visited.add(cell);
+      const target = targets.get(cell);
+      if (detects(target, config.detector)) {
+        model.phase = "Подтверждение цели";
+        yield { delay: config.detector.frames * 170 };
+        found.set(cell, target);
+        model.phase = "Висение";
+        yield { text: `Квадрат найден на ${label(cell)}. Ведущий завис.`, delay: 750 };
+      }
+    }
+
+    if (model.phase === "Висение" && length < positions.length) {
+      const rendezvous = previous[length - 1];
+      const parked = positions.slice(length + 1);
+      const occupied = positions.slice(0, length);
+      const path = paths([positions[length]], [...occupied, ...parked]).get(rendezvous);
+      if (path) {
+        model.phase = "Присоединение";
+        airborne[length] = true;
+        trails[length].push(positions[length]);
+        yield { text: `Дрон 0${length + 1} взлетел и направился к ${label(rendezvous)}.`, delay: 500 };
+        for (const next of path) yield move(length, next);
+        yield { text: `Дрон 0${length + 1} занял ${label(rendezvous)} и вошёл в змейку.`, delay: 450 };
+        length += 1;
+      } else {
+        yield { text: `Путь к ${label(rendezvous)} занят. Следующий дрон ждёт новой цели.`, delay: 600 };
+      }
+    }
+
+    model.phase = length > 1 ? "Полёт змейкой" : "Поиск целей";
+    const reachable = paths(positions.slice(0, length), positions.slice(length));
+    // The start is observed after an actual step, so a discovery always has a preceding marker.
+    const nextTarget = searchOrder.find(marker => !visited.has(marker) && reachable.get(marker)?.length);
+    if (nextTarget === undefined) break;
+    previous = positions.slice(0, length);
+    yield move(0, reachable.get(nextTarget)[0]);
+    for (let drone = 1; drone < length; drone += 1) yield move(drone, previous[drone - 1]);
+  }
+
+  model.phase = "Завершено";
+  airborne.fill(false);
+  const missed = SIZE * SIZE - visited.size;
+  yield {
+    text: `Посадка. Найдено целей: ${found.size}. ${missed ? `Метки вне доступного маршрута: ${missed}.` : "Проверены все метки."}`,
+    delay: 0,
+  };
+}
