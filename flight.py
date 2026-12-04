@@ -22,6 +22,7 @@ FINAL_STATES = {"done", "ready", "error"}
 DRONE_USER = "sverk"
 DRONE_PASSWORD = DRONE_USER
 SWARM_NETWORK_ID = 11
+LOG_DIR = Path(__file__).with_name("logs")
 
 
 def flight_options(data):
@@ -194,6 +195,27 @@ class Flight:
         self.radio_count = 0
         self.detection = None
         self.detector_ip = None
+        self.log_path = None
+        self.log_lock = threading.Lock()
+
+    def log_line(self, text):
+        path = self.log_path
+        if path is None:
+            return
+        try:
+            with self.log_lock, path.open("a", encoding="utf-8") as file:
+                file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+        except OSError:
+            pass
+
+    def open_log(self, operation):
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            self.log_path = LOG_DIR / f"{stamp}-{operation}-{self.run_id}.log"
+            self.log_line(f"operation={operation} run={self.run_id}")
+        except OSError:
+            self.log_path = None
 
     def snapshot(self):
         with self.lock:
@@ -214,6 +236,7 @@ class Flight:
             self.last_view = time.monotonic()
             self.stop.clear()
             self.run_id += 1
+            self.open_log("flight")
             self.events = []
             self.layout = [] if config["check_only"] else layout
             self.operation = "check" if config["check_only"] else "flight"
@@ -235,6 +258,7 @@ class Flight:
             self.active = True
             self.operation = "listen"
             self.detection = None
+            self.open_log("listen")
             self.layout = []
             self.events = []
             self.last_view = time.monotonic()
@@ -259,6 +283,7 @@ class Flight:
             self.active = True
             self.operation = "detect"
             self.detector_ip = address
+            self.open_log("detect")
             self.detection = None
             self.last_view = time.monotonic()
             self.stop.clear()
@@ -285,6 +310,10 @@ class Flight:
     def add_radio_event(self, message):
         with self.lock:
             self.radio_count += 1
+            self.log_line(
+                f"radio {message.get('direction')} board={message.get('board')} "
+                f"peer={message.get('peer')} {message.get('message')} [{message.get('delivery')}]",
+            )
             self.radio_log.append({
                 "id": self.radio_count, "time": time.strftime("%H:%M:%S"),
                 **{key: message.get(key) for key in ("direction", "message", "board", "peer", "delivery")},
@@ -334,6 +363,7 @@ class Flight:
     def set_info(self, phase, message, marker=None, *, slot=0, arrived=False, color=None):
         with self.lock:
             event = {"phase": phase, "message": message, "marker": marker}
+            self.log_line(f"slot={slot} phase={phase} marker={marker} arrived={arrived} {message}")
             if self.operation == "flight" and slot == 0 and phase in ("takeoff", "search", "land", "error"):
                 self.detection = None
             if phase != "trail":
@@ -346,6 +376,7 @@ class Flight:
         detail = ""
         slot = config["slot"]
         last_phase = None
+        self.log_line(f"slot={slot} config={json.dumps(config, ensure_ascii=False)}")
         try:
             with board_session(address, interface, config) as process:
                 threading.Thread(target=self.hold_connection, args=(process,), daemon=True).start()
@@ -368,6 +399,8 @@ class Flight:
                     except (ValueError, KeyError, TypeError):
                         if line.strip():
                             detail = line.strip()[:240]
+                            self.log_line(f"slot={slot} raw: {line.strip()[:400]}")
+            self.log_line(f"slot={slot} session ended last_phase={last_phase}")
             if last_phase not in FINAL_STATES:
                 self.set_info("error", f"Дрон {slot + 1:02d}: сеанс завершился без подтверждения. " + detail, slot=slot)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
