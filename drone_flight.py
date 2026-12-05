@@ -373,6 +373,12 @@ class Mission:
         self.marker = None
         self.swarm = None
         self.deadline = time.monotonic() + 180
+        self.map_yaw = 0.0
+        self.map_z = 0.0
+        self.frame_cos = 1.0
+        self.frame_sin = 0.0
+        self.frame_dx = 0.0
+        self.frame_dy = 0.0
     def read_state(self, frame):
         self.link.check()
         if time.monotonic() > self.deadline:
@@ -411,6 +417,7 @@ class Mission:
         ground = self.ground_state()
         height = self.config["height"]
         start = self.config["start"]
+        self.map_yaw = ground.yaw if math.isfinite(ground.yaw) else 0.0
         emit("takeoff", f"Вертикальный взлёт на {height:g} м в системе body.", start)
         self.arming_attempted = True
         result = self.drone.control.navigate(
@@ -431,10 +438,23 @@ class Mission:
 
         emit("localize", "Высота набрана. Жду локализацию ArUco.", start)
         self.wait_pose()
+        # Like the vendor's square_mission example: fly in the map frame and
+        # convert ArUco cells once through the drone's own pose pair.
+        pose_map = self.read_state("map")
+        pose_aruco = self.read_state(FRAME)
+        angle = pose_map.yaw - pose_aruco.yaw
+        self.frame_cos, self.frame_sin = math.cos(angle), math.sin(angle)
+        self.frame_dx = pose_map.x - (self.frame_cos * pose_aruco.x - self.frame_sin * pose_aruco.y)
+        self.frame_dy = pose_map.y - (self.frame_sin * pose_aruco.x + self.frame_cos * pose_aruco.y)
+        self.map_z = pose_map.z
         emit("localize", "Локализация ArUco есть. Перехожу к точкам карты.", start)
-        # yaw в map доступен всегда; aruco_map уже подтверждён выше.
-        yaw = self.read_state("map").yaw
-        return yaw if math.isfinite(yaw) else 0.0
+        return self.map_yaw
+
+    def to_map(self, x, y):
+        return (
+            self.frame_dx + self.frame_cos * x - self.frame_sin * y,
+            self.frame_dy + self.frame_sin * x + self.frame_cos * y,
+        )
 
     def wait_pose(self, timeout=8.0):
         until = time.monotonic() + timeout
@@ -443,7 +463,9 @@ class Mission:
                 state = self.read_state(FRAME)
             except TimeoutError:
                 state = None
-            if state is not None and all(math.isfinite(value) for value in (state.x, state.y, state.z)):
+            if state is not None and all(
+                math.isfinite(value) for value in (state.x, state.y, state.z, state.yaw)
+            ):
                 return
             time.sleep(0.25)
         raise FlightStopped("Нет локализации ArUco после взлёта.")
@@ -452,21 +474,21 @@ class Mission:
         state = self.telemetry()
         if not state.armed:
             raise FlightStopped("PX4 разоружён.")
-        # navigate_wait следит за прибытием на борту (action /navigate_to),
-        # без опроса телеметрии в aruco_map из Python.
+        x, y = self.to_map(point[0], point[1])
+        # Как в примере square_mission: полёт в map, высота от старта, без TF на каждую точку.
         last_error = None
         for attempt in range(attempts):
             try:
                 self.drone.control.navigate_wait(
-                    x=point[0], y=point[1], z=point[2], yaw=yaw, frame_id=FRAME,
+                    x=x, y=y, z=self.map_z, yaw=yaw, frame_id="map",
                     speed=self.config["speed"], auto_arm=False,
-                    tolerance=0.25, timeout=30.0,
+                    tolerance=0.25, timeout=60.0,
                 )
                 return
             except TimeoutError as error:
-                last_error = f"Не удалось достигнуть точки в {FRAME}: {error}"
+                last_error = f"Не удалось достигнуть точки: {error}"
             except RuntimeError as error:
-                last_error = f"Штатная навигация отклонила точку в {FRAME}: {error}"
+                last_error = f"Штатная навигация отклонила точку: {error}"
             if attempt + 1 < attempts:
                 time.sleep(1.0)
         raise FlightStopped(last_error)
