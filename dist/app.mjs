@@ -14,7 +14,7 @@ const defaults = {
   spacing: [1, 1],
   drones: [
     { mode: "real", ip: "192.168.1.16", cell: 12 },
-    { mode: "sim", ip: "192.168.1.9", cell: 15 },
+    { mode: "sim", ip: "192.168.1.19", cell: 15 },
     { mode: "sim", ip: "", cell: 3 },
   ],
   detector: { colors: [0, 1, 2], tolerance: 18, area: 0.5, frames: 3 },
