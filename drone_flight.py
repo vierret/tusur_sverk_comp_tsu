@@ -429,10 +429,24 @@ class Mission:
         else:
             raise FlightStopped("PX4 не подтвердил набор высоты.")
 
-        emit("localize", "Высота набрана. Перехожу к точкам карты ArUco.", start)
-        # yaw в map доступен всегда; aruco_map появится после захвата метки.
+        emit("localize", "Высота набрана. Жду локализацию ArUco.", start)
+        self.wait_pose()
+        emit("localize", "Локализация ArUco есть. Перехожу к точкам карты.", start)
+        # yaw в map доступен всегда; aruco_map уже подтверждён выше.
         yaw = self.read_state("map").yaw
         return yaw if math.isfinite(yaw) else 0.0
+
+    def wait_pose(self, timeout=8.0):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            try:
+                state = self.read_state(FRAME)
+            except TimeoutError:
+                state = None
+            if state is not None and all(math.isfinite(value) for value in (state.x, state.y, state.z)):
+                return
+            time.sleep(0.25)
+        raise FlightStopped("Нет локализации ArUco после взлёта.")
 
     def navigate(self, point, yaw, attempts=2):
         state = self.telemetry()
