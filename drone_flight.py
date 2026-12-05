@@ -44,61 +44,6 @@ class FlightStopped(Exception):
     pass
 
 
-class ServiceBridge:
-    """Expose offboard services under the names the swarm alpha expects.
-
-    The image starts offboard_control without a namespace, so its real services
-    are /set_trajectory and /emergency_stop. The swarm node checks
-    /offboard_control/set_trajectory and /offboard_control/emergency_stop
-    before accepting a protected trajectory goal; without them every goal is
-    rejected. This bridge forwards the aliases to the real services.
-    """
-
-    def __init__(self):
-        import rclpy
-        from rclpy.executors import MultiThreadedExecutor
-        from offboard_interfaces.srv import EmergencyStop, SetTrajectory
-
-        if not rclpy.ok():
-            rclpy.init()
-        self.node = rclpy.create_node("snake_service_bridge")
-        self.executor = MultiThreadedExecutor(num_threads=3)
-        self.executor.add_node(self.node)
-        self.thread = threading.Thread(target=self.executor.spin, daemon=True)
-        self.thread.start()
-        self.servers = []
-        for srv_type, alias, source in (
-            (SetTrajectory, "/offboard_control/set_trajectory", "/set_trajectory"),
-            (EmergencyStop, "/offboard_control/emergency_stop", "/emergency_stop"),
-        ):
-            client = self.node.create_client(srv_type, source)
-            if not client.wait_for_service(timeout_sec=1.0):
-                continue
-            self.servers.append(self.node.create_service(srv_type, alias, self.forward(client)))
-        if self.servers:
-            emit("bridge", "Подключил сервисы offboard_control для защищённой траектории.")
-
-    def forward(self, client):
-        def callback(request, response):
-            future = client.call_async(request)
-            deadline = time.monotonic() + 3
-            while not future.done() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            result = future.result() if future.done() else None
-            if result is not None:
-                for name in response.get_fields_and_field_types():
-                    setattr(response, name, getattr(result, name))
-            return response
-        return callback
-
-    def close(self):
-        try:
-            self.executor.shutdown()
-            self.node.destroy_node()
-        except Exception:
-            pass
-
-
 class FlightLink:
     def __init__(self):
         self.last = time.monotonic()
@@ -234,11 +179,9 @@ class RadioLog:
 
 
 class SwarmLink:
-    """Addressed ESP-NOW messages and the vendor's protected trajectory action."""
+    """Addressed ESP-NOW messages between the leader and its wing."""
 
     def __init__(self, mission):
-        from rclpy.action import ActionClient
-        from swarm_interfaces.action import SetTrajectoryWithAvoidance
         from swarm_interfaces.srv import SendMessage
 
         self.mission = mission
@@ -250,10 +193,6 @@ class SwarmLink:
         if (params["drone_id"] != mission.config["radio_id"] or params["network_id"] != 11 or
                 params["espnow_channel"] != mission.config["radio_channel"]):
             raise FlightStopped("Параметры ESP-NOW изменились после проверки.")
-        self.action_type = SetTrajectoryWithAvoidance
-        self.action = ActionClient(self.sdk.node, self.action_type, "/swarm/set_trajectory_with_avoidance")
-        if not self.action.wait_for_server(timeout_sec=4):
-            raise FlightStopped("Штатная защищённая траектория не запущена.")
         self.send_type = SendMessage
         self.target_field = field(SendMessage.Request, "target_id", "recipient_id", "dst_id", "to_id")
         self.send_field = field(SendMessage.Request, "payload", "data")
@@ -311,38 +250,6 @@ class SwarmLink:
             time.sleep(0.1)
         raise FlightStopped("Сосед не ответил по ESP-NOW.")
 
-    def protected_navigate(self, point, yaw):
-        goal = self.action_type.Goal()
-        goal.x, goal.y, goal.z = point
-        goal.yaw = yaw
-        goal.frame_id = FRAME
-        goal.auto_arm = False
-        goal.peer_ids = [self.peer]
-        goal.tolerance = 0.19
-        goal.timeout = 13.0
-        goal.hold_after_arrival = True
-        pending = self.action.send_goal_async(goal)
-        handle = None
-        result = None
-        try:
-            until = time.monotonic() + 16
-            while time.monotonic() < until:
-                self.mission.telemetry()
-                if pending.done() and handle is None:
-                    handle = pending.result()
-                    if not handle or not handle.accepted:
-                        raise FlightStopped("Борт отклонил защищённую траекторию.")
-                    result = handle.get_result_async()
-                if result and result.done():
-                    outcome = result.result().result
-                    if not outcome.success or outcome.safety_stop:
-                        raise FlightStopped(f"Защищённая траектория остановлена: {outcome.message}")
-                    return
-                time.sleep(0.1)
-            raise FlightStopped("Защищённая траектория не завершилась вовремя.")
-        finally:
-            if handle is not None and handle.accepted and (result is None or not result.done()):
-                handle.cancel_goal_async()
 
 class BlobDetector:
     def __init__(self, profile):
@@ -527,13 +434,10 @@ class Mission:
         yaw = self.read_state("map").yaw
         return yaw if math.isfinite(yaw) else 0.0
 
-    def navigate(self, point, yaw, protected=False):
+    def navigate(self, point, yaw):
         state = self.telemetry()
         if not state.armed:
             raise FlightStopped("PX4 разоружён.")
-        if protected:
-            self.swarm.protected_navigate(point, yaw)
-            return
         # navigate_wait следит за прибытием на борту (action /navigate_to),
         # без опроса телеметрии в aruco_map из Python.
         try:
@@ -600,10 +504,12 @@ class Mission:
         marker = start
         while marker is not None:
             self.marker = marker
+            if marker in body[1:]:
+                raise FlightStopped(f"Клетка ArUco {marker:02d} уже занята ведомым.")
             physical_wing = self.swarm is not None and len(body) >= 2
             previous = body[:]
             body[0] = marker
-            self.navigate((*markers[marker], z), yaw, protected=physical_wing)
+            self.navigate((*markers[marker], z), yaw)
             emit("search", f"Прибыл на ArUco {marker:02d}.", marker, arrived=True)
             if physical_wing:
                 sequence += 1
@@ -673,14 +579,15 @@ class Mission:
             if target not in markers or lead not in markers or target == lead or current == lead:
                 raise FlightStopped("Ведомый получил занятую или неизвестную метку.")
             if not self.arming_attempted:
+                # Маршрут в обход клетки, на которой стоит ведущий.
                 route = shortest_route(grid, current, target, {lead})
                 if route is None:
                     raise FlightStopped("Ведомому не удалось построить путь к предыдущей метке.")
                 yaw = self.takeoff()
                 for step in route:
-                    self.navigate((*markers[step], z), yaw, protected=True)
+                    self.navigate((*markers[step], z), yaw)
             elif math.dist(markers[current], markers[target]) == 1:
-                self.navigate((*markers[target], z), yaw, protected=True)
+                self.navigate((*markers[target], z), yaw)
             else:
                 raise FlightStopped("Ведомому предложен переход через несоседнюю метку.")
             self.marker = current = target
@@ -738,7 +645,6 @@ def main():
             emit("error", "На борту уже выполняется другая миссия «Змейка».")
             return
         drone = sverk_interfaces.init(Nodename="snake_leader")
-        bridge = ServiceBridge()
         mission = Mission(drone, link, config)
         error = None
         try:
@@ -757,7 +663,6 @@ def main():
             except Exception as exc:
                 emit("error", f"Посадка не подтверждена: {exc}", mission.marker)
             finally:
-                bridge.close()
                 drone.close()
 
 
