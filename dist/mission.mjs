@@ -50,32 +50,24 @@ function paths(formation, blocked) {
   return reachable;
 }
 
-function rectanglePlan(formation, parked) {
-  const rectangles = [[1, 2, 1, 2], [1, 2, 0, 3], [0, 3, 1, 2], [0, 3, 0, 3]];
-  const states = [...formationPaths(formation, parked)];
-  for (const [top, bottom, left, right] of rectangles) {
-    const ring = [];
-    for (let col = left; col <= right; col++) ring.push(top * SIZE + col);
-    for (let row = top + 1; row <= bottom; row++) ring.push(row * SIZE + right);
-    for (let col = right - 1; col >= left; col--) ring.push(bottom * SIZE + col);
-    for (let row = bottom - 1; row > top; row--) ring.push(row * SIZE + left);
-    if (ring.some(cell => parked.includes(cell))) continue;
-    for (const { formation: body, path } of states) {
-      const start = ring.indexOf(body[0]);
-      if (start === -1) continue;
-      for (const direction of [1, -1]) {
-        const lap = [];
-        let positions = body;
-        const steps = ring.length + body.length - 1;
-        for (let step = 1; step <= steps; step++) {
-          const index = (start + direction * step) % ring.length;
-          const cell = ring[(index + ring.length) % ring.length];
-          if (positions.includes(cell)) break;
-          lap.push(cell);
-          positions = [cell, ...positions.slice(0, -1)];
-        }
-        if (lap.length === steps) return { ring, route: [...path, ...lap] };
+function rectanglePlan(formation) {
+  // Central 2 x 2 loop. Landed drones and found objects are flown over.
+  const ring = [SIZE + 1, SIZE + 2, 2 * SIZE + 2, 2 * SIZE + 1];
+  for (const { formation: body, path } of formationPaths(formation, [])) {
+    const start = ring.indexOf(body[0]);
+    if (start === -1) continue;
+    for (const direction of [1, -1]) {
+      const lap = [];
+      let positions = body;
+      const steps = ring.length + body.length - 1;
+      for (let step = 1; step <= steps; step++) {
+        const index = (start + direction * step) % ring.length;
+        const cell = ring[(index + ring.length) % ring.length];
+        if (positions.includes(cell)) break;
+        lap.push(cell);
+        positions = [cell, ...positions.slice(0, -1)];
       }
+      if (lap.length === steps) return { ring, route: [...path, ...lap] };
     }
   }
   return null;
@@ -192,7 +184,7 @@ export function* fly(config, model) {
     if (found.size === TARGET_COUNT) {
       model.phase = "Прямоугольник вокруг центра";
       if (!rectangleSteps || length !== previousLength) {
-        const plan = rectanglePlan(formation, parked);
+        const plan = rectanglePlan(formation);
         if (!plan) {
           model.rectangle = [];
           yield { text: "Свободного маршрута вокруг центра нет. Перехожу к посадке.", delay: 500 };

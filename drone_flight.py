@@ -123,38 +123,24 @@ def next_patrol(grid, formation, parked, scanned):
     return next((reachable[cell] for cell in order if cell in reachable and cell not in scanned), None)
 
 
-def rectangle_plan(grid, formation, parked):
-    # Prefer the inner loop. Larger loops share the same center.
-    rectangles = []
-    for top, bottom, left, right in ((1, 2, 1, 2), (1, 2, 0, 3), (0, 3, 1, 2), (0, 3, 0, 3)):
-        ring = (
-            grid[top][left:right + 1]
-            + [grid[row][right] for row in range(top + 1, bottom + 1)]
-            + list(reversed(grid[bottom][left:right]))
-            + [grid[row][left] for row in range(bottom - 1, top, -1)]
-        )
-        if parked.isdisjoint(ring):
-            rectangles.append(ring)
-    if not rectangles:
-        return None
-
-    states = list(formation_paths(grid, formation, parked))
-    for ring in rectangles:
-        for body, approach in states:
-            if body[0] not in ring:
-                continue
-            start = ring.index(body[0])
-            for direction in (1, -1):
-                # Keep moving until the last follower has completed the lap.
-                lap = tuple(ring[(start + direction * step) % len(ring)]
-                            for step in range(1, len(ring) + len(body)))
-                positions = body
-                for marker in lap:
-                    if marker in positions:
-                        break
-                    positions = (marker, *positions[:-1])
-                else:
-                    return ring, (*approach, *lap)
+def rectangle_plan(grid, formation):
+    """Fly the central 2 x 2 loop. Landed drones and found objects are flown over."""
+    ring = [grid[1][1], grid[1][2], grid[2][2], grid[2][1]]
+    for body, approach in formation_paths(grid, formation, set()):
+        if body[0] not in ring:
+            continue
+        start = ring.index(body[0])
+        for direction in (1, -1):
+            # Keep moving until the last follower has completed the lap.
+            lap = tuple(ring[(start + direction * step) % len(ring)]
+                        for step in range(1, len(ring) + len(body)))
+            positions = body
+            for marker in lap:
+                if marker in positions:
+                    break
+                positions = (marker, *positions[:-1])
+            else:
+                return ring, (*approach, *lap)
     return None
 
 
@@ -660,7 +646,6 @@ class Mission:
         while marker is not None:
             on_rectangle = found == TARGET_COUNT
             previous_slots = tuple(body)
-            previous_parked = parked.copy()
             self.marker = marker
             if marker in parked or (marker in body.values() and marker != body[0]):
                 raise FlightStopped(f"Клетка ArUco {marker:02d} уже занята.")
@@ -724,8 +709,8 @@ class Mission:
             if found < TARGET_COUNT:
                 marker = next_patrol(grid, formation, parked, scanned)
                 continue
-            if rectangle_steps is None or tuple(body) != previous_slots or parked != previous_parked:
-                plan = rectangle_plan(grid, formation, parked)
+            if rectangle_steps is None or tuple(body) != previous_slots:
+                plan = rectangle_plan(grid, formation)
                 if plan is None:
                     emit("rectangle_unavailable", "Свободного маршрута вокруг центра нет. Перехожу к посадке.",
                          marker, rectangle=[])
