@@ -400,9 +400,18 @@ class Mission:
         return state
 
     def verify_map(self):
-        result = self.drone.service.call("/aruco/map/set_file", SetMapFile, timeout=4.0)
-        if not result or not result.success or result.active_map_file != MAP_NAME or result.marker_count != 16:
-            raise FlightStopped("На борту должна быть активна карта TUSUR.txt на 16 меток.")
+        error = None
+        for attempt in range(2):
+            try:
+                result = self.drone.service.call("/aruco/map/set_file", SetMapFile, timeout=10.0)
+                if result and result.success and result.active_map_file == MAP_NAME and result.marker_count == 16:
+                    return
+                error = "На борту должна быть активна карта TUSUR.txt на 16 меток."
+            except Exception as exc:
+                error = f"Сервис карты ArUco не ответил: {exc}"
+            if attempt == 0:
+                time.sleep(1.0)
+        raise FlightStopped(error or "Сервис карты ArUco не ответил.")
 
     def preflight(self, markers):
         emit("check", "Проверяю PX4, карту ArUco и камеру.")
