@@ -434,22 +434,28 @@ class Mission:
         yaw = self.read_state("map").yaw
         return yaw if math.isfinite(yaw) else 0.0
 
-    def navigate(self, point, yaw):
+    def navigate(self, point, yaw, attempts=2):
         state = self.telemetry()
         if not state.armed:
             raise FlightStopped("PX4 разоружён.")
         # navigate_wait следит за прибытием на борту (action /navigate_to),
         # без опроса телеметрии в aruco_map из Python.
-        try:
-            self.drone.control.navigate_wait(
-                x=point[0], y=point[1], z=point[2], yaw=yaw, frame_id=FRAME,
-                speed=self.config["speed"], auto_arm=False,
-                tolerance=0.19, timeout=13.0,
-            )
-        except TimeoutError as error:
-            raise FlightStopped(f"Не удалось достигнуть точки в {FRAME}: {error}")
-        except RuntimeError as error:
-            raise FlightStopped(f"Штатная навигация отклонила точку в {FRAME}: {error}")
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                self.drone.control.navigate_wait(
+                    x=point[0], y=point[1], z=point[2], yaw=yaw, frame_id=FRAME,
+                    speed=self.config["speed"], auto_arm=False,
+                    tolerance=0.25, timeout=30.0,
+                )
+                return
+            except TimeoutError as error:
+                last_error = f"Не удалось достигнуть точки в {FRAME}: {error}"
+            except RuntimeError as error:
+                last_error = f"Штатная навигация отклонила точку в {FRAME}: {error}"
+            if attempt + 1 < attempts:
+                time.sleep(1.0)
+        raise FlightStopped(last_error)
 
     def scan(self, detector):
         detector.reset()
@@ -514,7 +520,7 @@ class Mission:
             if physical_wing:
                 sequence += 1
                 self.swarm.send("step", sequence, previous[0], marker)
-                self.swarm.wait(("arrived",), sequence)
+                self.swarm.wait(("arrived",), sequence, timeout=60)
                 body[1] = previous[0]
             for slot in range(2 if physical_wing else 1, len(body)):
                 body[slot] = previous[slot - 1]
