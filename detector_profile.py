@@ -13,7 +13,7 @@ PROFILE_PATH = Path.home() / ".config/obrik-snake/detector.json"
 
 def validate_profile(profile):
     if not isinstance(profile, dict):
-        raise ValueError("Сначала выберите цвет в палитре.")
+        raise ValueError("Сначала выберите цвет в палитре или на кадре камеры.")
 
     def number(key, low, high, default=None):
         value = profile.get(key, default)

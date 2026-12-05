@@ -19,6 +19,8 @@ WEB_ROOT = Path(__file__).resolve().parent / "dist"
 LAN = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 # Darwin exposes IP_BOUND_IF in netinet/in.h even when Python omits the constant.
 IP_BOUND_IF = getattr(socket, "IP_BOUND_IF", 25)
+CAMERA_SNAPSHOT = "/snapshot?topic=/camera_1/image_raw&width=640&height=480&quality=80"
+MAX_CAMERA_BYTES = 2 * 1024 * 1024
 
 
 def lan_address(ip):
@@ -77,7 +79,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(404)
 
     def log_request(self, code="-", size="-"):
-        if not getattr(self, "flight_poll", False):
+        if not getattr(self, "quiet_request", False):
             super().log_request(code, size)
 
     def send_json(self, status, data):
@@ -90,7 +92,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path not in {"/api/status", "/api/flight", "/api/detector"}:
+        if self.path not in {"/api/status", "/api/flight", "/api/detector", "/api/camera"}:
             self.send_json(404, {"error": "unknown endpoint"})
             return
         port = self.server.server_port
@@ -122,6 +124,10 @@ class Handler(SimpleHTTPRequestHandler):
             self.handle_detector(data)
             return
 
+        if self.path == "/api/camera":
+            self.handle_camera(data)
+            return
+
         ips = data.get("ips")
         if not isinstance(ips, list) or len(ips) > 3 or not all(isinstance(ip, str) for ip in ips):
             self.send_json(400, {"error": "expected up to three IPv4 addresses"})
@@ -133,7 +139,7 @@ class Handler(SimpleHTTPRequestHandler):
     def handle_flight(self, data):
         flight = self.server.flight
         action = data.get("action")
-        self.flight_poll = action == "status"
+        self.quiet_request = action == "status"
         if action == "land":
             flight.stop.set()
         elif action == "stop_detect":
@@ -185,15 +191,18 @@ class Handler(SimpleHTTPRequestHandler):
                     layout[0] != {"marker": config["start"], "real": True}
                 ):
                     raise ValueError("Укажите стартовые метки трёх дронов на TUSUR.")
-                if layout[2]["real"]:
-                    raise ValueError("В реальной миссии сейчас доступны ведущий и один физический ведомый.")
-                wing_ip = None
-                if layout[1]["real"]:
-                    wing_ip = lan_address(data["wing_ip"]) if isinstance(data.get("wing_ip"), str) else None
-                    if not wing_ip or wing_ip == address:
-                        raise ValueError("Укажите другой IP для дрона 02.")
+                if layout[2]["real"] and not layout[1]["real"]:
+                    raise ValueError("Для трёх физических бортов дрон 02 тоже должен быть физическим.")
+                follower_ips = []
+                for slot, key in enumerate(("wing_ip", "third_ip"), 1):
+                    if layout[slot]["real"]:
+                        ip = data.get(key)
+                        follower_ip = lan_address(ip) if isinstance(ip, str) else None
+                        if not follower_ip or follower_ip == address or follower_ip in follower_ips:
+                            raise ValueError(f"Укажите отдельный IP для дрона {slot + 1:02d}.")
+                        follower_ips.append(follower_ip)
                 config["blocked"] = [drone["marker"] for drone in layout[1:] if drone["real"]]
-                flight.start(address, self.server.drone_interface, config, layout, wing_ip)
+                flight.start(address, self.server.drone_interface, config, layout, follower_ips)
             except ValueError as error:
                 self.send_json(400, {"message": str(error)})
                 return
@@ -224,6 +233,43 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json(502, {"message": str(error)})
             return
         self.send_json(200, result)
+
+    def handle_camera(self, data):
+        ip = data.get("ip")
+        address = lan_address(ip) if isinstance(ip, str) else None
+        if not address:
+            self.send_json(400, {"message": "Укажите IP физического ведущего."})
+            return
+
+        connection = DroneConnection(address, 8080, 3.0, self.server.drone_interface_index)
+        try:
+            connection.request("GET", CAMERA_SNAPSHOT, headers={"Connection": "close"})
+            with connection.getresponse() as response:
+                content_type = response.headers.get_content_type()
+                if response.status != 200 or content_type not in {"image/jpeg", "image/png"}:
+                    self.send_json(502, {"message": "Видеосервер ведущего не вернул изображение."})
+                    return
+                frame = response.read(MAX_CAMERA_BYTES + 1)
+        except (OSError, HTTPException):
+            self.send_json(502, {"message": "Камера ведущего не ответила. Проверьте подключение борта."})
+            return
+        finally:
+            connection.close()
+
+        if not frame or len(frame) > MAX_CAMERA_BYTES:
+            self.send_json(502, {"message": "Получен пустой или слишком большой кадр."})
+            return
+
+        self.quiet_request = True
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(frame)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(frame)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 

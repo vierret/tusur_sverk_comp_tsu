@@ -19,6 +19,7 @@ from detector_profile import load_profile
 FRAME = "aruco_map"
 MAP_NAME = "TUSUR.txt"
 MAP_DIR = Path.home() / "sverk_ws/src/sverk_drone/odometry/aruco/aruco_map/config"
+TARGET_COUNT = 2
 
 
 def radio_settings(sdk):
@@ -98,23 +99,63 @@ def shortest_route(grid, start, target, blocked):
     return None
 
 
-def next_patrol(grid, formation, parked, scanned):
-    order = [marker for row, values in enumerate(reversed(grid))
-             for marker in (values if row % 2 == 0 else values[::-1])]
+def formation_paths(grid, formation, parked):
     cells = {marker: (r, c) for r, row in enumerate(grid) for c, marker in enumerate(row)}
-    queue = deque([(formation, None)])
+    queue = deque([(formation, ())])
     explored = {formation}
-    reachable = {}
     while queue:
-        body, next_step = queue.popleft()
-        if next_step is not None:
-            reachable.setdefault(body[0], next_step)
+        body, path = queue.popleft()
+        yield body, path
         for head in neighbors(grid, cells, body[0]):
             shifted = (head, *body[:-1])
             if head not in body and head not in parked and shifted not in explored:
                 explored.add(shifted)
-                queue.append((shifted, head if next_step is None else next_step))
+                queue.append((shifted, (*path, head)))
+
+
+def next_patrol(grid, formation, parked, scanned):
+    order = [marker for row, values in enumerate(reversed(grid))
+             for marker in (values if row % 2 == 0 else values[::-1])]
+    reachable = {}
+    for body, path in formation_paths(grid, formation, parked):
+        if path:
+            reachable.setdefault(body[0], path[0])
     return next((reachable[cell] for cell in order if cell in reachable and cell not in scanned), None)
+
+
+def rectangle_plan(grid, formation, parked):
+    # Prefer the inner loop. Larger loops share the same center.
+    rectangles = []
+    for top, bottom, left, right in ((1, 2, 1, 2), (1, 2, 0, 3), (0, 3, 1, 2), (0, 3, 0, 3)):
+        ring = (
+            grid[top][left:right + 1]
+            + [grid[row][right] for row in range(top + 1, bottom + 1)]
+            + list(reversed(grid[bottom][left:right]))
+            + [grid[row][left] for row in range(bottom - 1, top, -1)]
+        )
+        if parked.isdisjoint(ring):
+            rectangles.append(ring)
+    if not rectangles:
+        return None
+
+    states = list(formation_paths(grid, formation, parked))
+    for ring in rectangles:
+        for body, approach in states:
+            if body[0] not in ring:
+                continue
+            start = ring.index(body[0])
+            for direction in (1, -1):
+                # Keep moving until the last follower has completed the lap.
+                lap = tuple(ring[(start + direction * step) % len(ring)]
+                            for step in range(1, len(ring) + len(body)))
+                positions = body
+                for marker in lap:
+                    if marker in positions:
+                        break
+                    positions = (marker, *positions[:-1])
+                else:
+                    return ring, (*approach, *lap)
+    return None
 
 
 def field(message_type, *names):
@@ -138,18 +179,19 @@ def radio_event(direction, own, peer, payload, delivery):
     except ValueError:
         message = None
     if isinstance(message, list) and len(message) == 5:
-        _, command, sequence, target, lead = message
+        _, command, sequence, target, occupied = message
         names = {
             "prepare": "Запрос готовности", "ready": "Ведомый готов",
             "step": "Переход на метку", "arrived": "Прибытие подтверждено",
             "finish": "Команда посадки", "landed": "Посадка подтверждена",
+            "retired": "Ведомый сел и вышел из змейки",
         }
         if isinstance(command, str) and command in names:
             text = f"{names[command]} · шаг {sequence}"
             if target is not None:
                 text += f" · ArUco {target}"
-            if lead is not None:
-                text += f" · ведущий на {lead}"
+            if occupied:
+                text += f" · занятые клетки: {occupied}"
     emit("radio_log", text[:240], direction=direction, board=own, peer=peer, delivery=delivery)
 
 
@@ -179,14 +221,13 @@ class RadioLog:
 
 
 class SwarmLink:
-    """Addressed ESP-NOW messages between the leader and its wing."""
+    """Addressed ESP-NOW messages between the leader and its followers."""
 
     def __init__(self, mission):
         from swarm_interfaces.srv import SendMessage
 
         self.mission = mission
         self.sdk = mission.drone
-        self.peer = mission.config["peer_id"]
         self.own = mission.config["radio_id"]
         self.session = mission.config["session"]
         params = radio_settings(self.sdk)
@@ -198,24 +239,25 @@ class SwarmLink:
         self.send_field = field(SendMessage.Request, "payload", "data")
         if not self.target_field or not self.send_field:
             raise FlightStopped("Версия интерфейсов ESP-NOW на борту несовместима с миссией.")
-        self.inbox = deque(maxlen=32)
+        self.inboxes = {peer: deque(maxlen=32) for peer in mission.config["radio_peers"]}
         self.log = RadioLog(self.sdk, self.own, self.receive)
 
     def receive(self, message):
-        if getattr(message, self.log.sender_field) != self.peer:
+        inbox = self.inboxes.get(getattr(message, self.log.sender_field))
+        if inbox is None:
             return
         raw = getattr(message, self.log.payload_field)
         try:
             data = json.loads(raw if isinstance(raw, str) else bytes(raw))
             if isinstance(data, list) and len(data) == 5 and data[0] == self.session:
-                self.inbox.append(data[1:])
+                inbox.append(data[1:])
         except (ValueError, TypeError):
             pass
 
-    def send(self, command, sequence, target=None, leader=None):
+    def send(self, peer, command, sequence, target=None, occupied=None, *, allow_ack_timeout=False):
         request = self.send_type.Request()
-        data = json.dumps([self.session, command, sequence, target, leader], separators=(",", ":"))
-        setattr(request, self.target_field, self.peer)
+        data = json.dumps([self.session, command, sequence, target, occupied], separators=(",", ":"))
+        setattr(request, self.target_field, peer)
         if not isinstance(getattr(request, self.send_field), str):
             data = list(data.encode("ascii"))
         setattr(request, self.send_field, data)
@@ -226,29 +268,34 @@ class SwarmLink:
         try:
             answer = self.sdk.service.call("/swarm/send", self.send_type, request, timeout=3.0)
         except Exception:
-            radio_event("tx", self.own, self.peer, data, "Доставка не подтверждена")
+            radio_event("tx", self.own, peer, data, "Доставка не подтверждена")
             raise
         delivered = getattr(answer, "delivered", None)
         if delivered is None:
             delivered = getattr(answer, "success", getattr(answer, "ok", False))
         if not delivered:
-            radio_event("tx", self.own, self.peer, data, "Доставка не подтверждена")
-            raise FlightStopped(getattr(answer, "error", "") or "ESP-NOW не подтвердил доставку.")
-        radio_event("tx", self.own, self.peer, data, "Доставка подтверждена")
+            radio_event("tx", self.own, peer, data, "Доставка не подтверждена")
+            error = getattr(answer, "error", "")
+            if allow_ack_timeout and error.strip().lower() == "ack timeout":
+                return False
+            raise FlightStopped(error or "ESP-NOW не подтвердил доставку.")
+        radio_event("tx", self.own, peer, data, "Доставка подтверждена")
+        return True
 
-    def wait(self, commands, sequence=None, timeout=22):
+    def wait(self, peer, commands, sequence=None, timeout=22):
+        inbox = self.inboxes[peer]
         until = time.monotonic() + timeout
         while time.monotonic() < until:
             if self.mission.arming_attempted:
                 self.mission.telemetry()
             else:
                 self.mission.read_state("map")
-            while self.inbox:
-                message = self.inbox.popleft()
+            while inbox:
+                message = inbox.popleft()
                 if message[0] in commands and (sequence is None or sequence == message[1]):
                     return message
             time.sleep(0.1)
-        raise FlightStopped("Сосед не ответил по ESP-NOW.")
+        raise FlightStopped(f"Борт ESP-NOW {peer} не ответил.")
 
 
 class BlobDetector:
@@ -379,11 +426,15 @@ class Mission:
         self.frame_sin = 0.0
         self.frame_dx = 0.0
         self.frame_dy = 0.0
-    def read_state(self, frame):
+        self.takeoff_ground = None
+        self.horizontal_started = False
+        self.world_pose_stamp = 0
+
+    def read_state(self, frame, timeout=1.5):
         self.link.check()
         if time.monotonic() > self.deadline:
             raise FlightStopped("Истекло время миссии.")
-        state = self.drone.control.get_telemetry(frame_id=frame, timeout=1.5)
+        state = self.drone.control.get_telemetry(frame_id=frame, timeout=timeout)
         if not state.connected:
             raise FlightStopped("Нет связи с PX4.")
         return state
@@ -392,7 +443,8 @@ class Mission:
         return self.read_state("map")
 
     def ground_state(self):
-        state = self.read_state("map")
+        # A fresh SSH runner can need longer to discover the ROS service.
+        state = self.read_state("map", timeout=5.0)
         if state.armed:
             raise FlightStopped("PX4 уже вооружён. Новая миссия остановлена.")
         if not all(math.isfinite(value) for value in (state.x, state.y, state.z, state.yaw)):
@@ -424,6 +476,7 @@ class Mission:
 
     def takeoff(self):
         ground = self.ground_state()
+        self.takeoff_ground = ground
         height = self.config["height"]
         start = self.config["start"]
         self.map_yaw = ground.yaw if math.isfinite(ground.yaw) else 0.0
@@ -487,20 +540,43 @@ class Mission:
         # Как в примере square_mission: полёт в map, высота от старта, без TF на каждую точку.
         last_error = None
         for attempt in range(attempts):
+            if self.config.get("slot"):
+                self.follower_pose()
+                self.horizontal_started = True
             try:
                 self.drone.control.navigate_wait(
                     x=x, y=y, z=self.map_z, yaw=yaw, frame_id="map",
                     speed=self.config["speed"], auto_arm=False,
                     tolerance=0.25, timeout=60.0,
                 )
-                return
             except TimeoutError as error:
                 last_error = f"Не удалось достигнуть точки: {error}"
             except RuntimeError as error:
                 last_error = f"Штатная навигация отклонила точку: {error}"
+            else:
+                if self.config.get("slot"):
+                    self.follower_pose(point)
+                return
             if attempt + 1 < attempts:
                 time.sleep(1.0)
         raise FlightStopped(last_error)
+
+    def remember_world_pose(self, message):
+        stamp = message.header.stamp
+        self.world_pose_stamp = stamp.sec * 1_000_000_000 + stamp.nanosec
+
+    def follower_pose(self, point=None):
+        state = self.read_state(FRAME if point is not None else "map")
+        if not state.armed or state.mode.upper() != "OFFBOARD":
+            raise FlightStopped(f"PX4 ведомого вне OFFBOARD ({state.mode}).")
+        age = self.drone.node.get_clock().now().nanoseconds - self.world_pose_stamp
+        if not 0 <= age < 500_000_000:
+            raise FlightStopped("У ведомого нет свежей позы ArUco.")
+        if point is not None and (
+            not all(math.isfinite(value) for value in (state.x, state.y))
+            or math.dist((state.x, state.y), point[:2]) > 0.35
+        ):
+            raise FlightStopped("Позиция ведомого по ArUco не совпала с ожидаемой клеткой.")
 
     def scan(self, detector):
         detector.reset()
@@ -515,33 +591,57 @@ class Mission:
         detector.report()
         return False
 
+    def prepare_follower(self, peer):
+        until = time.monotonic() + 16
+        while True:
+            self.link.check()
+            try:
+                # The ready reply proves that prepare arrived even if the radio ACK was lost.
+                self.swarm.send(peer, "prepare", 0, allow_ack_timeout=True)
+                self.swarm.wait(peer, ("ready",), 0, timeout=3)
+                return
+            except FlightStopped:
+                if time.monotonic() >= until:
+                    raise
+                time.sleep(0.35)
+
+    def move_follower(self, peer, sequence, target, occupied, timeout):
+        if target in occupied:
+            raise FlightStopped(f"Клетка ArUco {target:02d} уже занята.")
+        self.swarm.send(peer, "step", sequence, target, sorted(occupied))
+        command, _, confirmed, _ = self.swarm.wait(peer, ("arrived", "retired"), sequence, timeout=timeout)
+        if command == "retired":
+            if type(confirmed) is not int or not 0 <= confirmed <= 15 or confirmed in occupied:
+                raise FlightStopped(f"Борт ESP-NOW {peer} не подтвердил свободную клетку посадки.")
+            return confirmed
+        if confirmed != target:
+            raise FlightStopped(f"Борт ESP-NOW {peer} подтвердил не ту клетку.")
+        return None
+
     def run(self):
         grid, markers = load_map()
         start = self.config["start"]
+        slot = self.config.get("slot", 0)
+        if "radio_peers" not in self.config:
+            peer = self.config.get("peer_id")
+            self.config["radio_peers"] = [peer] if peer else []
+        peers = self.config["radio_peers"]
+        if slot and not peers:
+            raise FlightStopped("Ведомому не назначен ведущий ESP-NOW.")
         profile = None
-        if self.config.get("slot", 0) == 0:
+        if slot == 0:
             profile = load_profile()
             if profile is None:
                 raise FlightStopped("На ведущем нет профиля детекции. Выберите цвет в палитре и нажмите «Применить».")
         self.preflight(markers)
-        if self.config.get("peer_id"):
+        if peers:
             self.swarm = SwarmLink(self)
-            if self.config["slot"] == 1:
-                self.follow(grid, markers)
+            if slot:
+                self.follow(grid, markers, peers[0])
                 return
-            emit("check", "Проверяю обмен ESP-NOW с ведомым.")
-            # A ready follower can start slightly later in its own SSH session.
-            until = time.monotonic() + 16
-            while True:
-                self.link.check()
-                try:
-                    self.swarm.send("prepare", 0)
-                    self.swarm.wait(("ready",), 0, timeout=3)
-                    break
-                except FlightStopped:
-                    if time.monotonic() >= until:
-                        raise
-                    time.sleep(0.35)
+            for peer in peers:
+                emit("check", f"Проверяю обмен ESP-NOW с бортом {peer}.")
+                self.prepare_follower(peer)
         if self.config["check_only"]:
             emit("ready", "Наземная проверка пройдена. Координаты ArUco использую при обходе.", start)
             return
@@ -550,72 +650,128 @@ class Mission:
         z = self.config["height"]
         scanned = set()
         found = 0
-        body = [start]
-        sequence = 0
+        body = {0: start}
+        parked = set(self.config["blocked"])
+        retired = set()
+        join_after = {1: 1, 2: 2}
+        sequences = dict.fromkeys(peers, 0)
+        rectangle_steps = None
         marker = start
         while marker is not None:
+            on_rectangle = found == TARGET_COUNT
+            previous_slots = tuple(body)
+            previous_parked = parked.copy()
             self.marker = marker
-            if marker in body[1:]:
-                raise FlightStopped(f"Клетка ArUco {marker:02d} уже занята ведомым.")
-            physical_wing = self.swarm is not None and len(body) >= 2
-            previous = body[:]
+            if marker in parked or (marker in body.values() and marker != body[0]):
+                raise FlightStopped(f"Клетка ArUco {marker:02d} уже занята.")
+            previous = list(body.values())
             body[0] = marker
             self.navigate((*markers[marker], z), yaw)
-            emit("search", f"Прибыл на ArUco {marker:02d}.", marker, arrived=True)
-            if physical_wing:
-                sequence += 1
-                self.swarm.send("step", sequence, previous[0], marker)
-                self.swarm.wait(("arrived",), sequence, timeout=60)
-                body[1] = previous[0]
-            for slot in range(2 if physical_wing else 1, len(body)):
-                body[slot] = previous[slot - 1]
-                emit("trail", f"Виртуальный дрон {slot + 1:02d} на ArUco {body[slot]:02d}.",
-                     body[slot], arrived=True, virtual_slot=slot)
-            detected = marker not in scanned and self.scan(detector)
-            scanned.add(marker)
-            if detected:
-                found += 1
-                emit("hold", f"Найдена цветная цель на ArUco {marker:02d}.", marker, color=profile["hex"])
-                until = time.monotonic() + 1.5
-                while time.monotonic() < until:
-                    self.telemetry()
-                    time.sleep(0.2)
-            if len(body) < min(3, 1 + found):
-                slot = len(body)
-                joining_marker = previous[slot - 1]
-                if joining_marker not in body:
-                    if self.swarm and slot == 1:
-                        sequence += 1
-                        self.swarm.send("step", sequence, joining_marker, marker)
-                        self.swarm.wait(("arrived",), sequence, timeout=65)
+            phase = "rectangle_move" if on_rectangle else "search"
+            emit(phase, f"Прибыл на ArUco {marker:02d}.", marker, arrived=True)
+            for slot, target in zip(list(body)[1:], previous):
+                if slot <= len(peers):
+                    peer = peers[slot - 1]
+                    sequences[peer] += 1
+                    occupied = (set(body.values()) - {body[slot]}) | parked
+                    landed = self.move_follower(peer, sequences[peer], target, occupied, timeout=60)
+                    if landed is not None:
+                        retired.add(slot)
+                        parked.add(landed)
+                        del body[slot]
+                        if slot == 1 and 2 <= len(peers) and 2 not in body:
+                            join_after[2] = min(TARGET_COUNT, max(join_after[2], found + 1))
+                        break
+                else:
+                    emit("trail", f"Виртуальный дрон {slot + 1:02d} на ArUco {target:02d}.",
+                         target, arrived=True, virtual_slot=slot)
+                body[slot] = target
+            if not on_rectangle and marker not in scanned:
+                scanned.add(marker)
+                if self.scan(detector):
+                    found += 1
+                    emit("hold", f"Найдена цветная цель на ArUco {marker:02d}.", marker, color=profile["hex"])
+                    until = time.monotonic() + 1.5
+                    while time.monotonic() < until:
+                        self.telemetry()
+                        time.sleep(0.2)
+            for slot, required in join_after.items():
+                if slot in body or slot in retired:
+                    continue
+                joining_marker = previous[-1]
+                if found >= required and joining_marker not in body.values() and joining_marker not in parked:
+                    if slot <= len(peers):
+                        peer = peers[slot - 1]
+                        start_marker = self.config["blocked"][slot - 1]
+                        occupied = set(body.values()) | (parked - {start_marker})
+                        if shortest_route(grid, start_marker, joining_marker, occupied) is not None:
+                            sequences[peer] += 1
+                            landed = self.move_follower(peer, sequences[peer], joining_marker, occupied, timeout=65)
+                            parked.remove(start_marker)
+                            if landed is None:
+                                body[slot] = joining_marker
+                            else:
+                                retired.add(slot)
+                                parked.add(landed)
+                                if slot == 1:
+                                    join_after[2] = min(TARGET_COUNT, max(join_after[2], found + 1))
                     else:
                         emit("trail", f"Виртуальный дрон {slot + 1:02d} присоединился на ArUco {joining_marker:02d}.",
                              joining_marker, arrived=True, virtual_slot=slot)
-                    body.append(joining_marker)
-            parked = set(self.config["blocked"])
-            if self.swarm and len(body) >= 2:
-                parked.discard(self.config["peer_start"])
-            marker = next_patrol(grid, tuple(body), parked, scanned)
-        emit("search", f"Облёт завершён. Найдено целей: {found}.", self.marker)
-        if self.swarm:
-            self.swarm.send("finish", sequence + 1)
-            self.swarm.wait(("landed",), sequence + 1, timeout=28)
+                        body[slot] = joining_marker
+                break
+            formation = tuple(body.values())
+            if found < TARGET_COUNT:
+                marker = next_patrol(grid, formation, parked, scanned)
+                continue
+            if rectangle_steps is None or tuple(body) != previous_slots or parked != previous_parked:
+                plan = rectangle_plan(grid, formation, parked)
+                if plan is None:
+                    emit("rectangle_unavailable", "Свободного маршрута вокруг центра нет. Перехожу к посадке.",
+                         marker, rectangle=[])
+                    break
+                ring, steps = plan
+                rectangle_steps = deque(steps)
+                emit("rectangle", "Поиск закончен. Летим по прямоугольнику вокруг центра.", marker, rectangle=ring)
+            if not rectangle_steps:
+                emit("rectangle_move", "Круг вокруг центра завершён.", marker)
+            marker = rectangle_steps.popleft() if rectangle_steps else None
+        emit("search", f"Миссия завершает облёт. Найдено целей: {found}.", self.marker)
+        for slot, peer in reversed(list(enumerate(peers, 1))):
+            if slot in retired:
+                continue
+            sequence = sequences[peer] + 1
+            self.swarm.send(peer, "finish", sequence)
+            self.swarm.wait(peer, ("landed",), sequence, timeout=28)
 
-    def follow(self, grid, markers):
-        current = self.config["start"]
+    def follow(self, grid, markers, leader):
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        from rclpy.qos import qos_profile_sensor_data
+
+        self.marker = current = self.config["start"]
+        name = f"Дрон {self.config['slot'] + 1:02d}"
         z = self.config["height"]
         yaw = 0.0
-        emit("check", "Дрон 02 ожидает ведущего по ESP-NOW.", current)
-        self.swarm.wait(("prepare",), 0, timeout=20)
-        self.swarm.send("ready", 0)
+        emit("check", f"{name} ожидает ведущего по ESP-NOW.", current)
+        self.swarm.wait(leader, ("prepare",), 0, timeout=40)
         if self.config["check_only"]:
-            emit("ready", "Дрон 02 прошёл проверку ESP-NOW.", current)
+            for attempt in range(3):
+                self.link.check()
+                if self.swarm.send(leader, "ready", 0, allow_ack_timeout=True):
+                    break
+                if attempt < 2:
+                    time.sleep(0.25)
+            emit("ready", f"{name} прошёл проверку ESP-NOW.", current)
             return
+        self.swarm.send(leader, "ready", 0, allow_ack_timeout=True)
+        self.drone.topic.subscribe(
+            PoseWithCovarianceStamped, "/aruco/world_pose", self.remember_world_pose, qos_profile_sensor_data,
+        )
         last_sequence = 0
         while True:
-            command, sequence, target, lead = self.swarm.wait(("prepare", "step", "finish"), timeout=180)
+            command, sequence, target, occupied = self.swarm.wait(leader, ("prepare", "step", "finish"), timeout=180)
             if command == "prepare":
-                self.swarm.send("ready", 0)
+                self.swarm.send(leader, "ready", 0, allow_ack_timeout=True)
                 continue
             if type(sequence) is not int or sequence != last_sequence + 1:
                 raise FlightStopped("Нарушена последовательность команд ESP-NOW.")
@@ -624,39 +780,68 @@ class Mission:
                 if self.arming_attempted:
                     self.land()
                     self.arming_attempted = False
-                self.swarm.send("landed", sequence)
-                emit("done", "Дрон 02 на земле.", self.marker)
+                self.swarm.send(leader, "landed", sequence)
+                emit("done", f"{name} на земле.", self.marker)
                 return
-            if target not in markers or lead not in markers or target == lead or current == lead:
+            if (
+                type(target) is not int or target not in markers or not isinstance(occupied, list)
+                or not 1 <= len(occupied) <= 2
+                or any(type(cell) is not int or cell not in markers for cell in occupied)
+                or target in occupied or current in occupied
+            ):
                 raise FlightStopped("Ведомый получил занятую или неизвестную метку.")
-            if not self.arming_attempted:
-                # Маршрут в обход клетки, на которой стоит ведущий.
-                route = shortest_route(grid, current, target, {lead})
+            try:
+                route = shortest_route(grid, current, target, occupied)
                 if route is None:
-                    raise FlightStopped("Ведомому не удалось построить путь к предыдущей метке.")
-                yaw = self.takeoff()
+                    raise FlightStopped("Ведомому не удалось построить путь в обход занятых клеток.")
+                if not self.arming_attempted:
+                    yaw = self.takeoff()
+                    self.follower_pose(markers[current])
                 for step in route:
                     self.navigate((*markers[step], z), yaw)
-            elif math.dist(markers[current], markers[target]) == 1:
-                self.navigate((*markers[target], z), yaw)
-            else:
-                raise FlightStopped("Ведомому предложен переход через несоседнюю метку.")
+                    self.marker = step
+            except (FlightStopped, RuntimeError, TimeoutError) as error:
+                if self.arming_attempted:
+                    self.retire_follower(leader, sequence, name, markers, error)
+                    return
+                raise
             self.marker = current = target
-            emit("search", f"Дрон 02 занял ArUco {target:02d}.", target, arrived=True)
-            self.swarm.send("arrived", sequence)
+            emit("search", f"{name} занял ArUco {target:02d}.", target, arrived=True)
+            self.swarm.send(leader, "arrived", sequence, target)
+
+    def retire_follower(self, leader, sequence, name, markers, error):
+        emit("follower_recovery", str(error), self.marker)
+        ground = self.takeoff_ground
+        expected = self.to_map(*markers[self.marker]) if self.horizontal_started else (ground.x, ground.y)
+        state = self.land()
+        self.arming_attempted = False
+        if (
+            not all(math.isfinite(value) for value in (state.x, state.y, state.z))
+            or math.dist((state.x, state.y), expected) > 0.30
+            or abs(state.z - ground.z) > 0.30
+        ):
+            raise FlightStopped(f"{name} сел, но клетка посадки не подтверждена.")
+        self.link.check()
+        self.swarm.send(leader, "retired", sequence, self.marker, allow_ack_timeout=True)
+        emit("done", f"{name} сел на ArUco {self.marker:02d} и вышел из змейки. {error}", self.marker, arrived=True)
 
     def land(self):
+        try:
+            state = self.drone.control.get_telemetry(frame_id="map", timeout=1.5)
+        except (RuntimeError, TimeoutError):
+            pass
+        else:
+            if state.connected and not state.armed:
+                return state
         emit("land", "Отправляю команду посадки.", self.marker)
         result = self.drone.control.land(timeout=5.0)
-        if not result.success:
-            raise RuntimeError(result.message)
         until = time.monotonic() + 20
         while time.monotonic() < until:
-            state = self.drone.control.get_telemetry(timeout=1.5)
+            state = self.drone.control.get_telemetry(frame_id="map", timeout=1.5)
             if state.connected and not state.armed:
-                return
+                return state
             time.sleep(0.2)
-        raise RuntimeError("PX4 не подтвердил разоружение после команды посадки.")
+        raise RuntimeError(result.message if not result.success else "PX4 не подтвердил разоружение после команды посадки.")
 
 
 def main():

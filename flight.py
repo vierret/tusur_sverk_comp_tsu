@@ -228,7 +228,7 @@ class Flight:
                 "detector_ip": self.detector_ip if self.operation == "detect" else None,
             }
 
-    def start(self, address, interface, config, layout, wing_ip=None):
+    def start(self, address, interface, config, layout, follower_ips=()):
         with self.lock:
             if self.active:
                 raise RuntimeError("Ведущий уже выполняет проверку или полёт.")
@@ -242,11 +242,11 @@ class Flight:
             self.operation = "check" if config["check_only"] else "flight"
             self.detection = None
             self.info = {"phase": "connect", "message": "Подключаюсь к ведущему по SSH.", "marker": None}
-            self.running = {0, 1} if wing_ip else {0}
+            self.running = set(range(1 + len(follower_ips)))
             config["slot"] = 0
-            if wing_ip:
+            if follower_ips:
                 threading.Thread(
-                    target=self.prepare_group, args=(address, wing_ip, interface, config, layout), daemon=True,
+                    target=self.prepare_group, args=([address, *follower_ips], interface, config, layout), daemon=True,
                 ).start()
             else:
                 threading.Thread(target=self.run, args=(address, interface, config), daemon=True).start()
@@ -319,20 +319,20 @@ class Flight:
                 **{key: message.get(key) for key in ("direction", "message", "board", "peer", "delivery")},
             })
 
-    def prepare_group(self, address, wing_ip, interface, config, layout):
-        self.set_info("check", "Читаю параметры ESP-NOW обоих бортов по SSH.")
+    def prepare_group(self, addresses, interface, config, layout):
+        self.set_info("check", "Читаю параметры ESP-NOW физических бортов по SSH.")
         try:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                leader, follower = pool.map(lambda ip: discover_radio(ip, interface), (address, wing_ip))
-            own, peer = leader["drone_id"], follower["drone_id"]
-            net, peer_net = leader["network_id"], follower["network_id"]
-            channel, peer_channel = leader["espnow_channel"], follower["espnow_channel"]
-            if net != SWARM_NETWORK_ID or peer_net != SWARM_NETWORK_ID:
-                raise ValueError(f"У обоих бортов SWARM_NETWORK_ID должен быть 11. Сейчас {net} и {peer_net}.")
-            if not (1 <= own <= 255 and 1 <= peer <= 255 and own != peer):
-                raise ValueError(f"Индивидуальные SWARM_ID должны различаться. Сейчас {own} и {peer}.")
-            if not (1 <= channel <= 13 and channel == peer_channel):
-                raise ValueError(f"У обоих бортов должен быть один канал ESP-NOW. Сейчас {channel} и {peer_channel}.")
+            with ThreadPoolExecutor(max_workers=len(addresses)) as pool:
+                radios = list(pool.map(lambda ip: discover_radio(ip, interface), addresses))
+            ids = [radio["drone_id"] for radio in radios]
+            own, *peers = ids
+            channel = radios[0]["espnow_channel"]
+            if any(radio["network_id"] != SWARM_NETWORK_ID for radio in radios):
+                raise ValueError("У всех бортов SWARM_NETWORK_ID должен быть 11.")
+            if len(set(ids)) != len(ids) or not all(1 <= radio_id <= 255 for radio_id in ids):
+                raise ValueError("Индивидуальные SWARM_ID всех бортов должны быть разными (1–255).")
+            if not 1 <= channel <= 13 or any(radio["espnow_channel"] != channel for radio in radios):
+                raise ValueError("У всех бортов должен быть один канал ESP-NOW.")
             if self.stop.is_set() or time.monotonic() - self.last_view > 5:
                 raise ValueError("Запуск отменён до подключения бортов.")
         except (RuntimeError, ValueError, TypeError, KeyError) as error:
@@ -342,11 +342,12 @@ class Flight:
                 self.active = False
             return
 
-        config.update(radio_id=own, peer_id=peer, radio_channel=channel,
-                      peer_start=layout[1]["marker"], session=secrets.token_hex(6))
-        wing = {**config, "slot": 1, "start": layout[1]["marker"], "radio_id": peer, "peer_id": own}
-        threading.Thread(target=self.run, args=(wing_ip, interface, wing), daemon=True).start()
-        self.run(address, interface, config)
+        config.update(radio_id=own, radio_peers=peers, radio_channel=channel, session=secrets.token_hex(6))
+        for slot, (ip, peer) in enumerate(zip(addresses[1:], peers), 1):
+            follower = {**config, "slot": slot, "start": layout[slot]["marker"],
+                        "radio_id": peer, "radio_peers": [own]}
+            threading.Thread(target=self.run, args=(ip, interface, follower), daemon=True).start()
+        self.run(addresses[0], interface, config)
 
     def hold_connection(self, process):
         while process.poll() is None:
@@ -360,15 +361,18 @@ class Flight:
                 return
             self.stop.wait(0.7)
 
-    def set_info(self, phase, message, marker=None, *, slot=0, arrived=False, color=None):
+    def set_info(self, phase, message, marker=None, *, slot=0, arrived=False, color=None, rectangle=None):
         with self.lock:
             event = {"phase": phase, "message": message, "marker": marker}
             self.log_line(f"slot={slot} phase={phase} marker={marker} arrived={arrived} {message}")
-            if self.operation == "flight" and slot == 0 and phase in ("takeoff", "search", "land", "error"):
+            if self.operation == "flight" and slot == 0 and phase in ("takeoff", "search", "rectangle", "land", "error"):
                 self.detection = None
             if phase != "trail":
                 self.info = event
-            self.events.append({**event, "slot": slot, "arrived": arrived, "color": color})
+            event = {**event, "slot": slot, "arrived": arrived, "color": color}
+            if rectangle is not None:
+                event["rectangle"] = rectangle
+            self.events.append(event)
             if phase == "error":
                 self.stop.set()
 
@@ -394,7 +398,7 @@ class Flight:
                         self.set_info(
                             last_phase, str(update["message"])[:400], update.get("marker"),
                             slot=event_slot, arrived=update.get("arrived") is True,
-                            color=update.get("color"),
+                            color=update.get("color"), rectangle=update.get("rectangle") if slot == 0 else None,
                         )
                     except (ValueError, KeyError, TypeError):
                         if line.strip():

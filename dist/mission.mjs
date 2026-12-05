@@ -1,4 +1,5 @@
 export const SIZE = 4;
+const TARGET_COUNT = 2;
 export const COLORS = [
   { title: "Зелёный", hex: "#158053", shades: ["#187c44", "#0c8163"] },
   { title: "Жёлтый", hex: "#d59d22", shades: ["#ca8b20", "#d4ae24"] },
@@ -24,13 +25,12 @@ function neighbors(cell) {
   ].filter(next => next >= 0);
 }
 
-function paths(formation, blocked) {
+function* formationPaths(formation, blocked) {
   const queue = [{ formation, path: [] }];
   const seen = new Set([formation.join()]);
-  const reachable = new Map();
   for (const step of queue) {
+    yield step;
     const [head] = step.formation;
-    if (!reachable.has(head)) reachable.set(head, step.path);
     for (const next of neighbors(head)) {
       if (blocked.includes(next) || step.formation.includes(next)) continue;
       const moved = [next, ...step.formation.slice(0, -1)];
@@ -40,7 +40,45 @@ function paths(formation, blocked) {
       queue.push({ formation: moved, path: [...step.path, next] });
     }
   }
+}
+
+function paths(formation, blocked) {
+  const reachable = new Map();
+  for (const { formation: [head], path } of formationPaths(formation, blocked)) {
+    if (!reachable.has(head)) reachable.set(head, path);
+  }
   return reachable;
+}
+
+function rectanglePlan(formation, parked) {
+  const rectangles = [[1, 2, 1, 2], [1, 2, 0, 3], [0, 3, 1, 2], [0, 3, 0, 3]];
+  const states = [...formationPaths(formation, parked)];
+  for (const [top, bottom, left, right] of rectangles) {
+    const ring = [];
+    for (let col = left; col <= right; col++) ring.push(top * SIZE + col);
+    for (let row = top + 1; row <= bottom; row++) ring.push(row * SIZE + right);
+    for (let col = right - 1; col >= left; col--) ring.push(bottom * SIZE + col);
+    for (let row = bottom - 1; row > top; row--) ring.push(row * SIZE + left);
+    if (ring.some(cell => parked.includes(cell))) continue;
+    for (const { formation: body, path } of states) {
+      const start = ring.indexOf(body[0]);
+      if (start === -1) continue;
+      for (const direction of [1, -1]) {
+        const lap = [];
+        let positions = body;
+        const steps = ring.length + body.length - 1;
+        for (let step = 1; step <= steps; step++) {
+          const index = (start + direction * step) % ring.length;
+          const cell = ring[(index + ring.length) % ring.length];
+          if (positions.includes(cell)) break;
+          lap.push(cell);
+          positions = [cell, ...positions.slice(0, -1)];
+        }
+        if (lap.length === steps) return { ring, route: [...path, ...lap] };
+      }
+    }
+  }
+  return null;
 }
 
 export function rgbHue(red, green, blue) {
@@ -91,6 +129,7 @@ export function createMission(config) {
     airborne: [false, false, false],
     visited: new Set(),
     found: new Map(),
+    rectangle: [],
     phase: "Готово к старту",
   };
 }
@@ -107,6 +146,8 @@ export function* fly(config, model) {
 
   let length = 1;
   let previous = null;
+  let rectangleSteps = null;
+  let rectangleCompleted = false;
   airborne[0] = true;
   trails[0].push(positions[0]);
   model.phase = "Поиск целей";
@@ -114,7 +155,7 @@ export function* fly(config, model) {
 
   while (true) {
     const cell = positions[0];
-    if (!visited.has(cell) && previous !== null) {
+    if (found.size < TARGET_COUNT && !visited.has(cell) && previous !== null) {
       visited.add(cell);
       const target = targets.get(cell);
       if (detects(target, config.detector)) {
@@ -126,7 +167,8 @@ export function* fly(config, model) {
       }
     }
 
-    if (model.phase === "Висение" && length < positions.length) {
+    const previousLength = length;
+    if (found.size >= length && length < positions.length) {
       const rendezvous = previous[length - 1];
       const parked = positions.slice(length + 1);
       const occupied = positions.slice(0, length);
@@ -139,18 +181,42 @@ export function* fly(config, model) {
         for (const next of path) yield move(length, next);
         yield { text: `Дрон 0${length + 1} занял ${label(rendezvous)} и вошёл в змейку.`, delay: 450 };
         length += 1;
-      } else {
+      } else if (model.phase === "Висение") {
         yield { text: `Путь к ${label(rendezvous)} занят. Следующий дрон ждёт новой цели.`, delay: 600 };
       }
     }
 
-    model.phase = length > 1 ? "Полёт змейкой" : "Поиск целей";
-    const reachable = paths(positions.slice(0, length), positions.slice(length));
-    // The start is observed after an actual step, so a discovery always has a preceding marker.
-    const nextTarget = searchOrder.find(marker => !visited.has(marker) && reachable.get(marker)?.length);
-    if (nextTarget === undefined) break;
+    let next;
+    const formation = positions.slice(0, length);
+    const parked = positions.slice(length);
+    if (found.size === TARGET_COUNT) {
+      model.phase = "Прямоугольник вокруг центра";
+      if (!rectangleSteps || length !== previousLength) {
+        const plan = rectanglePlan(formation, parked);
+        if (!plan) {
+          model.rectangle = [];
+          yield { text: "Свободного маршрута вокруг центра нет. Перехожу к посадке.", delay: 500 };
+          break;
+        }
+        model.rectangle = plan.ring;
+        rectangleSteps = plan.route;
+        yield { text: "Поиск закончен. Летим по прямоугольнику вокруг центра.", delay: 500 };
+      }
+      if (!rectangleSteps.length) {
+        rectangleCompleted = true;
+        break;
+      }
+      next = rectangleSteps.shift();
+    } else {
+      model.phase = length > 1 ? "Полёт змейкой" : "Поиск целей";
+      const reachable = paths(formation, parked);
+      // The start is observed after an actual step, so a discovery has a preceding marker.
+      const nextTarget = searchOrder.find(marker => !visited.has(marker) && reachable.get(marker)?.length);
+      if (nextTarget === undefined) break;
+      next = reachable.get(nextTarget)[0];
+    }
     previous = positions.slice(0, length);
-    yield move(0, reachable.get(nextTarget)[0]);
+    yield move(0, next);
     for (let drone = 1; drone < length; drone += 1) yield move(drone, previous[drone - 1]);
   }
 
@@ -158,7 +224,9 @@ export function* fly(config, model) {
   airborne.fill(false);
   const missed = SIZE * SIZE - visited.size;
   yield {
-    text: `Посадка. Найдено целей: ${found.size}. ${missed ? `Метки вне доступного маршрута: ${missed}.` : "Проверены все метки."}`,
+    text: `Посадка. Найдено целей: ${found.size}. ` + (found.size === TARGET_COUNT ?
+      (rectangleCompleted ? "Круг вокруг центра завершён." : "") :
+      (missed ? `Непроверенные метки: ${missed}.` : "Проверены все метки.")),
     delay: 0,
   };
 }

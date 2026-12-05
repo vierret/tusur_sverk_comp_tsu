@@ -1,4 +1,5 @@
 import { rgbHue } from "./mission.mjs";
+import { mountCamera } from "./camera.mjs";
 
 const parameters = [["tolerance", "°"], ["area", "%"], ["frames", ""]];
 const palette = [
@@ -30,6 +31,9 @@ export function mountProfile(section, settings, onChange, onApplied) {
   const swatch = section.querySelector("#profile-swatch");
   const range = section.querySelector("#profile-range");
   const picker = section.querySelector("#target-color");
+  const camera = mountCamera(section, selectColor);
+  const toleranceHelp = section.querySelector("#tolerance-help");
+  const hueHelp = toleranceHelp.textContent;
   const chips = palette.map(([title, hex]) => {
     const chip = document.createElement("button");
     chip.type = "button";
@@ -60,6 +64,7 @@ export function mountProfile(section, settings, onChange, onApplied) {
   }
 
   function render() {
+    camera.configure(locked ? null : address);
     button.disabled = !address || !draft || !dirty || saving || locked;
     status.textContent = message;
     picker.disabled = locked;
@@ -72,7 +77,10 @@ export function mountProfile(section, settings, onChange, onApplied) {
     range.textContent = draft ?
       (draft.use_hue ? `H ${format.format(draft.hue)}° ± ${format.format(settings.tolerance)}°` :
         `Яркость ${draft.min_value}–${draft.max_value}%`) : "";
+    const brightnessOnly = draft?.use_hue === false;
+    toleranceHelp.textContent = brightnessOnly ? "Для этого цвета используется яркость. Размер пятна и число кадров можно настроить ниже." : hueHelp;
     for (const { name, unit, input, output } of controls) {
+      input.disabled = locked || (name === "tolerance" && brightnessOnly);
       input.value = settings[name];
       output.textContent = `${format.format(input.valueAsNumber)}${unit}`;
       input.style.setProperty("--progress", `${100 * (input.value - input.min) / (input.max - input.min)}%`);

@@ -35,7 +35,7 @@ export function mountFlight(config, onState) {
     else detectResult.style.removeProperty("--detected-color");
     if (result) {
       setText(detectLabel, result.present ? "Цель есть под ведущим" : "Цели нет под ведущим");
-      setText(detectDetail, result.present ? `Пятно занимает ${result.area.toLocaleString("ru-RU")}% кадра.` : "Кадр обработан на борту.");
+      setText(detectDetail, "Кадр обработан на борту.");
     } else {
       setText(detectLabel, watching || inFlight ? "Жду данные с ведущего" : "Нет данных с ведущего");
       setText(detectDetail, detectError || (state?.operation === "detect" ? state.message :
@@ -145,11 +145,10 @@ export function mountFlight(config, onState) {
   }
 
   start.addEventListener("click", () => {
-    const { ip, cell } = config.drones[0];
-    const marker = String(config.ids[cell]).padStart(2, "0");
-    const wing = config.drones[1];
-    $("#flight-board").textContent = `${ip} · старт ArUco ${marker}` +
-      (wing.mode === "real" ? ` · ведомый ${wing.ip || "без IP"}` : "");
+    $("#flight-board").textContent = config.drones
+      .filter(drone => drone.mode === "real")
+      .map(({ ip, cell }) => `${ip || "без IP"} · ArUco ${String(config.ids[cell]).padStart(2, "0")}`)
+      .join(" / ");
     $("#flight-confirm").checked = false;
     $("#flight-form-error").textContent = "";
     $("#flight-check-status").textContent = "";
@@ -206,8 +205,7 @@ export function mountFlight(config, onState) {
       $("#flight-form-error").textContent = "Подтвердите стартовую позицию и свободную зону.";
       return;
     }
-    const leader = config.drones[0];
-    const wing = config.drones[1];
+    const [leader, wing, third] = config.drones;
     pending = true;
     checking = action === "check";
     draw();
@@ -219,6 +217,7 @@ export function mountFlight(config, onState) {
         blocked: config.drones.slice(1).filter(drone => drone.mode === "real").map(drone => config.ids[drone.cell]),
         layout: config.drones.map(drone => ({ marker: config.ids[drone.cell], real: drone.mode === "real" })),
         wing_ip: wing.mode === "real" ? wing.ip : null,
+        third_ip: third.mode === "real" ? third.ip : null,
         height: $("#flight-height").valueAsNumber,
         speed: $("#flight-speed").valueAsNumber,
       });

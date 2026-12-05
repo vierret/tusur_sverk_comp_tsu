@@ -15,7 +15,7 @@ const defaults = {
   drones: [
     { mode: "real", ip: "192.168.1.16", cell: 12 },
     { mode: "sim", ip: "192.168.1.19", cell: 15 },
-    { mode: "sim", ip: "", cell: 3 },
+    { mode: "sim", ip: "192.168.1.30", cell: 3 },
   ],
   detector: { colors: [0, 1, 2], tolerance: 18, area: 0.5, frames: 3 },
 };
@@ -25,7 +25,9 @@ function load() {
     const stored = JSON.parse(localStorage.getItem(storageKey));
     if (stored && typeof stored === "object") {
       delete stored.targets;
-      if (stored.drones?.[1] && !stored.drones[1].ip) stored.drones[1].ip = defaults.drones[1].ip;
+      for (const slot of [1, 2]) {
+        if (stored.drones?.[slot] && !stored.drones[slot].ip) stored.drones[slot].ip = defaults.drones[slot].ip;
+      }
       if (stored.ids?.length === 16 && stored.ids.every((id, index) => id === index) &&
           stored.origin?.length === 2 && stored.origin.every(value => value === 0) &&
           stored.spacing?.length === 2 && stored.spacing.every(value => value === 0.5)) {
@@ -106,6 +108,17 @@ function drawTrails() {
   canvas.height = Math.round(rect.height * scale);
   const ctx = canvas.getContext("2d");
   ctx.scale(scale, scale);
+  if (model.rectangle.length) {
+    ctx.strokeStyle = "#08797065";
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    for (const cell of model.rectangle) {
+      ctx.lineTo((cell % SIZE + 0.5) * rect.width / SIZE,
+        (Math.floor(cell / SIZE) + 0.5) * rect.height / SIZE);
+    }
+    ctx.closePath();
+    ctx.stroke();
+  }
   ctx.lineWidth = 2;
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
@@ -124,6 +137,7 @@ function renderMap() {
   const [dx, dy] = config.spacing.map(value => coordinate.format(value));
   const latest = [...model.found].at(-1);
   renderDiscovery(latest);
+  $("#rectangle-key").hidden = !model.rectangle.length;
   $("#map-caption").textContent = dx === dy ?
     `4 × 4 метки · шаг ${dx} м` : `4 × 4 метки · шаг ${dx} × ${dy} м`;
   $("#axis-x").replaceChildren(...Array.from({ length: 4 }, (_, column) => axisLabel(physicalCoords(column)[0])));
@@ -483,7 +497,11 @@ function renderRealFlight(state) {
       model.trails[event.slot].push(cell);
       model.airborne[event.slot] = true;
       model.visible[event.slot] = true;
-      if (event.slot === 0) model.visited.add(cell);
+      if (event.slot === 0 && event.phase === "search") model.visited.add(cell);
+    }
+    if (event.slot === 0 && Array.isArray(event.rectangle)) {
+      const rectangle = event.rectangle.map(marker => config.ids.indexOf(marker));
+      model.rectangle = rectangle.includes(-1) ? [] : rectangle;
     }
     const color = typeof event.color === "string" && /^#[a-f0-9]{6}$/i.test(event.color)
       ? event.color : COLORS[event.color]?.hex;
@@ -500,7 +518,10 @@ function renderRealFlight(state) {
   if (!state.active && !state.events.some(event => event.phase === "error")) model.airborne.fill(false);
   if (state.active) {
     model.phase = { connect: "Подключение", check: "Предполётная проверка", takeoff: "Взлёт",
-      localize: "Переход к карте", stopping: "Миссия прервана", land: "Посадка" }[state.phase] ?? "Реальный полёт";
+      localize: "Переход к карте", stopping: "Миссия прервана", land: "Посадка",
+      rectangle: "Прямоугольник вокруг центра", rectangle_move: "Прямоугольник вокруг центра",
+      rectangle_unavailable: "Нет свободного контура" }[state.phase] ??
+      (model.rectangle.length ? "Прямоугольник вокруг центра" : "Реальный полёт");
   } else if (model.failed) {
     model.phase = state.events.some(event => event.phase === "localize") ? "Полёт прерван" : "Взлёт не подтверждён";
   } else {
