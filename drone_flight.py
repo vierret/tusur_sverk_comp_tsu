@@ -44,6 +44,61 @@ class FlightStopped(Exception):
     pass
 
 
+class ServiceBridge:
+    """Expose offboard services under the names the swarm alpha expects.
+
+    The image starts offboard_control without a namespace, so its real services
+    are /set_trajectory and /emergency_stop. The swarm node checks
+    /offboard_control/set_trajectory and /offboard_control/emergency_stop
+    before accepting a protected trajectory goal; without them every goal is
+    rejected. This bridge forwards the aliases to the real services.
+    """
+
+    def __init__(self):
+        import rclpy
+        from rclpy.executors import MultiThreadedExecutor
+        from offboard_interfaces.srv import EmergencyStop, SetTrajectory
+
+        if not rclpy.ok():
+            rclpy.init()
+        self.node = rclpy.create_node("snake_service_bridge")
+        self.executor = MultiThreadedExecutor(num_threads=3)
+        self.executor.add_node(self.node)
+        self.thread = threading.Thread(target=self.executor.spin, daemon=True)
+        self.thread.start()
+        self.servers = []
+        for srv_type, alias, source in (
+            (SetTrajectory, "/offboard_control/set_trajectory", "/set_trajectory"),
+            (EmergencyStop, "/offboard_control/emergency_stop", "/emergency_stop"),
+        ):
+            client = self.node.create_client(srv_type, source)
+            if not client.wait_for_service(timeout_sec=1.0):
+                continue
+            self.servers.append(self.node.create_service(srv_type, alias, self.forward(client)))
+        if self.servers:
+            emit("bridge", "Подключил сервисы offboard_control для защищённой траектории.")
+
+    def forward(self, client):
+        def callback(request, response):
+            future = client.call_async(request)
+            deadline = time.monotonic() + 3
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            result = future.result() if future.done() else None
+            if result is not None:
+                for name in response.get_fields_and_field_types():
+                    setattr(response, name, getattr(result, name))
+            return response
+        return callback
+
+    def close(self):
+        try:
+            self.executor.shutdown()
+            self.node.destroy_node()
+        except Exception:
+            pass
+
+
 class FlightLink:
     def __init__(self):
         self.last = time.monotonic()
@@ -683,6 +738,7 @@ def main():
             emit("error", "На борту уже выполняется другая миссия «Змейка».")
             return
         drone = sverk_interfaces.init(Nodename="snake_leader")
+        bridge = ServiceBridge()
         mission = Mission(drone, link, config)
         error = None
         try:
@@ -701,6 +757,7 @@ def main():
             except Exception as exc:
                 emit("error", f"Посадка не подтверждена: {exc}", mission.marker)
             finally:
+                bridge.close()
                 drone.close()
 
 
